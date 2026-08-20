@@ -16,7 +16,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.4 /uv /usr/local/bin/uv
 WORKDIR /app
 
 # Dependency layer: cached until the lockfile actually changes.
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-install-project --no-dev
 
 # Source layer.
