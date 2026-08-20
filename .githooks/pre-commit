@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+#
+# Blocks commits that would leak a credential.
+#
+# Rationale: this repo's whole job is to run real model providers in CI, so
+# real keys are on the developer's machine at all times. A leak here is one
+# careless `git add .` away, and rotating a provider key mid-run invalidates
+# every baseline comparison in flight.
+#
+# Install (once per clone):  git config core.hooksPath .githooks
+# Bypass (only for a false positive you have eyeballed):  git commit --no-verify
+
+set -uo pipefail
+
+# The hook and the docs necessarily *describe* key formats, so exclude them
+# from their own scan.
+EXCLUDES=(':(exclude).githooks/' ':(exclude)CLAUDE.md')
+
+STAGED=$(git diff --cached --name-only --diff-filter=ACM -- . "${EXCLUDES[@]}")
+[ -z "$STAGED" ] && exit 0
+
+# Each entry is "human label<TAB>extended regex".
+PATTERNS=(
+  'OpenAI key\tsk-(proj-)?[A-Za-z0-9_-]{20,}'
+  'Anthropic key\tsk-ant-[A-Za-z0-9_-]{20,}'
+  'Slack webhook\thooks\.slack\.com/services/[A-Za-z0-9/+_-]{20,}'
+  'Slack token\txox[baprs]-[A-Za-z0-9-]{10,}'
+  'AWS access key id\tAKIA[0-9A-Z]{16}'
+  'GitHub token\tgh[pousr]_[A-Za-z0-9]{36,}'
+  'Google API key\tAIza[0-9A-Za-z_-]{35}'
+  'Private key block\t-----BEGIN [A-Z ]*PRIVATE KEY-----'
+  'Assigned secret\t(API_KEY|SECRET|TOKEN|PASSWORD|WEBHOOK_URL)[[:space:]]*[=:][[:space:]]*.?[A-Za-z0-9_/+-]{16,}'
+)
+
+FOUND=0
+for entry in "${PATTERNS[@]}"; do
+  label=${entry%%$'\t'*}
+  regex=${entry#*$'\t'}
+
+  # Scan only added lines, so pre-existing history does not re-trigger.
+  hits=$(git diff --cached -U0 -- . "${EXCLUDES[@]}" \
+          | grep -E '^\+' | grep -v '^\+\+\+' \
+          | grep -nE "$regex" || true)
+
+  if [ -n "$hits" ]; then
+    if [ "$FOUND" -eq 0 ]; then
+      echo ""
+      echo "  COMMIT BLOCKED - possible credential in staged changes"
+      echo ""
+      FOUND=1
+    fi
+    echo "  [$label]"
+    # Redact the match itself so the hook does not print the secret to a
+    # terminal scrollback or CI log.
+    echo "$hits" | sed -E 's/[A-Za-z0-9_\/+-]{12,}/<redacted>/g' | sed 's/^/    /'
+    echo ""
+  fi
+done
+
+if [ "$FOUND" -eq 1 ]; then
+  cat <<'MSG'
+  Move the value into .env (gitignored) and read it via os.environ.
+  Keep .env.example holding the key NAME with an empty value.
+
+  If this is genuinely a false positive:  git commit --no-verify
+MSG
+  echo ""
+  exit 1
+fi
+
+exit 0

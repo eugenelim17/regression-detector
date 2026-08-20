@@ -1,0 +1,132 @@
+# CLAUDE.md
+
+Guidance for Claude Code when working in this repository.
+
+## What this project is
+
+A CI/CD-style **regression detection system for an LLM-powered email
+classifier**. Every time a prompt or a model changes, the pipeline re-runs the
+feature against a versioned golden dataset, scores the outputs, compares them
+to the last known-good baseline, and fails the build and alerts Slack if
+quality dropped.
+
+The premise is that most teams ship prompt changes blind: the diff looks fine,
+CI is green because CI only tests the code around the model, and the quality
+loss only surfaces through user complaints. This project closes that gap by
+treating **eval score deltas as a build signal**, exactly like a failing test
+or a performance budget.
+
+The feature under test is an email classifier that does two things per input:
+
+1. Assigns a **category** (a fixed enum, e.g. billing / bug report / feature
+   request / spam).
+2. Produces a short **summary** of the email for a human triage queue.
+
+That pairing is deliberate: one output is objectively checkable and one is not,
+which is what forces the two-tier eval design below.
+
+## Two-tier eval design
+
+Grading is split into two tiers, and they are never averaged into a single
+opaque number.
+
+**Tier 1 - deterministic category matching.** The predicted category is
+compared to the human-authored label by exact match. No model is involved in
+grading. This tier is cheap, perfectly reproducible, and any movement in it is
+a real signal. It is the tier that gates the build hardest.
+
+**Tier 2 - judged summary quality.** The summary is scored by an LLM judge
+against a rubric (faithfulness to the source email, coverage of the actionable
+detail, brevity). This tier is necessary because there is no exact-match answer
+for a summary, but it is inherently noisier than tier 1: judges drift, they are
+sensitive to rubric wording, and they disagree with themselves across runs.
+
+Consequences for anything built here:
+
+- Report the two tiers **separately**. A blended score lets a tier-1 accuracy
+  drop hide behind a tier-2 gain.
+- Tier-2 thresholds must be justified against measured judge noise, not picked
+  by feel. Establish a run-to-run variance baseline before choosing a delta
+  that counts as a regression.
+- The judge is itself a dependency with a pinned snapshot. Changing the judge
+  model or the rubric invalidates historical tier-2 baselines; treat that as a
+  baseline reset and say so explicitly in the report.
+- Prefer moving a check from tier 2 to tier 1 whenever it can be made
+  deterministic (length bounds, required entity present, valid JSON shape).
+
+## Hard rules
+
+### Model snapshots are always pinned, never floating aliases
+
+Every model reference - the classifier under test and the judge - must be a
+dated snapshot id, never a floating alias that the provider silently
+repoints.
+
+The reason is the entire point of the project: this system exists to attribute
+a score change to a specific prompt or code change. If the model underneath can
+change without a commit, then a red build no longer identifies a cause, and the
+tool's central claim is false. A provider-side model update is a legitimate
+thing to evaluate - but as a deliberate, committed, one-variable-at-a-time
+change, which is only possible if the previous snapshot was pinned.
+
+The same reasoning extends to the environment: the Python version, the
+dependency lockfile, and the container base image are pinned and kept in
+agreement across `.python-version`, `pyproject.toml`, `uv.lock`, the
+`Dockerfile`, and `.github/workflows/ci.yml`. Environment drift is
+indistinguishable from a real regression in the report.
+
+### Golden dataset content is human-authored, never LLM-generated
+
+Every input email and every expected label and reference summary in
+`data/golden/` is written or curated by a human.
+
+The reason is that an LLM-generated golden set measures agreement with the
+generating model rather than correctness. It bakes that model's blind spots
+into the definition of "correct", so a regression that both models share
+becomes invisible - the eval passes precisely when it should fail. It also
+smooths away the messy, ambiguous, adversarial inputs that real inboxes
+contain and that regressions actually surface on.
+
+A model may be used to *triage* candidates for human review - clustering,
+flagging near-duplicates, proposing coverage gaps - but the label a case is
+scored against must come from a person, and the dataset is reviewed as a
+versioned artifact like source code.
+
+## Layout
+
+```
+src/regressor/         # the package: runner, graders, baselines, alerting
+prompts/               # versioned prompt YAML (prompt + pinned model snapshot)
+data/golden/           # golden dataset, JSONL, human-authored
+tests/                 # unit tests for the harness itself
+.github/workflows/     # CI: lint, types, tests, and the eval gate
+reports/               # generated run reports (HTML/JSON, gitignored)
+```
+
+Supporting files: `.env.example` documents required secrets (real values live
+in a gitignored `.env`); `.githooks/pre-commit` blocks commits containing
+credential-shaped strings; `Dockerfile` builds the pinned, non-root run
+environment.
+
+## Toolchain
+
+Python 3.12 managed by **uv**, containerized with **Docker**, remote operations
+via the **GitHub CLI**.
+
+```bash
+uv sync                        # install (creates/uses .venv)
+uv run pytest                  # tests
+uv run ruff check . && uv run ruff format --check .
+uv run mypy                    # strict
+git config core.hooksPath .githooks   # once per clone, enables the secret scan
+docker build -t regressor .
+```
+
+Use `uv run <cmd>` rather than `pip`, a hand-rolled virtualenv, or a bare
+`python`.
+
+## Status
+
+Session 0 complete: scaffold, tooling, and this document. **No application
+logic is implemented yet** - `src/regressor/` contains only the package marker
+and a placeholder entry point.
