@@ -1,7 +1,13 @@
 # Pinned to the same 3.12 the local toolchain and CI use. A floating tag would
 # let the container drift from the environment baselines were recorded in,
 # which would make an environment change look identical to a model regression.
-FROM python:3.12-slim AS base
+#
+# The digest, not just the tag, is what makes that true: `python:3.12-slim` is
+# republished on every patch release, so the tag alone would still drift. This
+# digest is the multi-arch index (3.12.14-slim-trixie), so it resolves on both
+# an arm64 workstation and an amd64 CI runner. Bumping it is a deliberate,
+# one-variable commit that invalidates environment-sensitive baselines.
+FROM python:3.12-slim@sha256:2c941e860699f878900b0edc2403613c234d4b32eda3cc9fa7036991a2a63c4a AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
