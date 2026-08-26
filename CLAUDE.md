@@ -18,8 +18,8 @@ or a performance budget.
 
 The feature under test is an email classifier that does two things per input:
 
-1. Assigns a **category** (a fixed enum, e.g. billing / bug report / feature
-   request / spam).
+1. Assigns a **category** (a fixed enum: billing / technical / account /
+   general, defined once as `Category` in `src/regressor/contracts.py`).
 2. Produces a short **summary** of the email for a human triage queue.
 
 That pairing is deliberate: one output is objectively checkable and one is not,
@@ -127,6 +127,16 @@ Use `uv run <cmd>` rather than `pip`, a hand-rolled virtualenv, or a bare
 
 ## Status
 
-Session 0 complete: scaffold, tooling, and this document. **No application
-logic is implemented yet** - `src/regressor/` contains only the package marker
-and a placeholder entry point.
+Session 0 complete: scaffold, tooling, and this document.
+
+Session 1 complete: the feature under test. `contracts.py` holds the typed
+models (`EmailInput`, `ClassificationOutput`, `PromptConfig`,
+`ClassificationResult`); `prompts.py` loads versioned prompt YAML and derives
+each prompt's `content_hash` at load time; `classify.py` exposes a single async
+`classify()` that calls the pinned model with structured outputs and returns a
+result row whether the call succeeded or failed. `prompts/v1_baseline.yaml` is
+the first prompt revision.
+
+**Not implemented yet**: the golden dataset, both grader tiers, baseline
+storage and comparison, the run report, Slack alerting, and the CLI - the
+module entry point is still a placeholder.

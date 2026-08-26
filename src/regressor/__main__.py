@@ -1,14 +1,15 @@
 """Module entry point.
 
-Scaffold placeholder. The eval runner CLI arrives in a later session; for now
-this exists so the container image has something runnable to verify against.
+Still a placeholder: the feature under test exists, but the eval runner CLI
+that drives it over the golden set arrives in a later session. For now this
+exists so the container image has something runnable to verify against.
 """
 
 from regressor import __version__
 
 
 def main() -> int:
-    print(f"regressor {__version__} - scaffold only, no eval logic yet")  # noqa: T201
+    print(f"regressor {__version__} - classifier implemented, no eval runner yet")  # noqa: T201
     return 0
 
 
