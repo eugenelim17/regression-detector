@@ -137,6 +137,26 @@ each prompt's `content_hash` at load time; `classify.py` exposes a single async
 result row whether the call succeeded or failed. `prompts/v1_baseline.yaml` is
 the first prompt revision.
 
-**Not implemented yet**: the golden dataset, both grader tiers, baseline
-storage and comparison, the run report, Slack alerting, and the CLI - the
-module entry point is still a placeholder.
+Session 2 complete: golden dataset infrastructure - the container and tooling,
+not the data. `dataset.py` defines `GoldenExample` (the human-authored case
+schema, with `acceptable_categories` defaulting to `[expected_category]` for
+genuinely ambiguous emails), the registered `Slice` and `Provenance`
+vocabularies, JSONL storage kept sorted by id for reviewable diffs, and
+`validate_file`, which accumulates every problem in a file rather than stopping
+at the first. `cli.py` provides `validate` and `add`; `python -m regressor` with
+no arguments prints status and exits 0, which is what the container smoke check
+in CI depends on.
+
+Both `data/golden/dataset.jsonl` and `data/golden/annotations_secondary.jsonl`
+are committed empty. Cases are authored by a person through `add`; per the hard
+rule above, nothing in this repository generates example content.
+
+`add --secondary` records a second annotator's independent label for an
+existing case: it picks the id from the primary dataset and copies the email
+text, but deliberately hides the first annotator's category and summary, since
+showing them would anchor the second judgement and inflate the agreement number
+the file exists to measure.
+
+**Not implemented yet**: the golden cases themselves, both grader tiers,
+baseline storage and comparison, the run report, Slack alerting, and the eval
+runner - `add` and `validate` are the only CLI commands so far.
