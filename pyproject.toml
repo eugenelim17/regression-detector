@@ -17,6 +17,9 @@ dependencies = [
     "rich>=13.9",
 ]
 
+[project.scripts]
+regressor = "regressor.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.3",

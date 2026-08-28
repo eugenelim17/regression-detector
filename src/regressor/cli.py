@@ -2,8 +2,8 @@
 
 Two commands, both operating on the JSONL files in `data/golden/`:
 
-    uv run python -m regressor validate
-    uv run python -m regressor add
+    uv run regressor dataset validate
+    uv run regressor dataset add
 
 The `add` flow exists so that cases are entered against the schema rather than
 hand-written into JSONL, where a mistyped field name or an unregistered slice
@@ -352,14 +352,19 @@ def build_parser() -> argparse.ArgumentParser:
     # arguments and must exit 0, so a bare invocation prints status instead.
     subparsers = parser.add_subparsers(dest="command")
 
-    validate_parser = subparsers.add_parser("validate", help="check the golden dataset")
+    # Grouped under `dataset` so later sessions can add sibling groups - `run`,
+    # `baseline`, `report` - without the top level becoming a flat pile of verbs.
+    dataset_parser = subparsers.add_parser("dataset", help="author and check the golden dataset")
+    dataset_sub = dataset_parser.add_subparsers(dest="dataset_command")
+
+    validate_parser = dataset_sub.add_parser("validate", help="check the golden dataset")
     validate_parser.add_argument(
         "--secondary",
         action="store_true",
         help="also validate the secondary annotation file",
     )
 
-    add_parser = subparsers.add_parser("add", help="author one new example interactively")
+    add_parser = dataset_sub.add_parser("add", help="author one new example interactively")
     add_parser.add_argument(
         "--secondary",
         action="store_true",
@@ -376,18 +381,25 @@ def build_parser() -> argparse.ArgumentParser:
 def _print_status() -> None:
     console.print(f"[bold]regressor {__version__}[/bold]")
     console.print("golden dataset tooling is available:\n")
-    console.print("  python -m regressor validate [--secondary]   check the dataset")
-    console.print("  python -m regressor add [--secondary]        author one example")
+    console.print("  regressor dataset validate [--secondary]   check the dataset")
+    console.print("  regressor dataset add [--secondary]        author one example")
     console.print("\n[dim]The eval runner arrives in a later session.[/dim]")
 
 
-def _dispatch(args: argparse.Namespace) -> int:
-    if args.command == "validate":
+def _dispatch_dataset(args: argparse.Namespace) -> int:
+    if args.dataset_command == "validate":
         return _validate(args.data_dir, include_secondary=args.secondary)
-    if args.command == "add":
+    if args.dataset_command == "add":
         if args.secondary:
             return _add_secondary(args.data_dir, args.annotator)
         return _add_primary(args.data_dir, args.annotator)
+    console.print("[red]Pick a dataset command: validate or add.[/red]")
+    return 2
+
+
+def _dispatch(args: argparse.Namespace) -> int:
+    if args.command == "dataset":
+        return _dispatch_dataset(args)
     console.print(f"[red]Unknown command {args.command!r}[/red]")
     return 2
 

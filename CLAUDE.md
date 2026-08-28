@@ -120,6 +120,11 @@ uv run ruff check . && uv run ruff format --check .
 uv run mypy                    # strict
 git config core.hooksPath .githooks   # once per clone, enables the secret scan
 docker build -t regressor .
+
+uv run regressor dataset validate           # check the golden dataset
+uv run regressor dataset validate --secondary
+uv run regressor dataset add                # author one case interactively
+uv run regressor dataset add --secondary    # second annotator's independent label
 ```
 
 Use `uv run <cmd>` rather than `pip`, a hand-rolled virtualenv, or a bare
@@ -143,9 +148,15 @@ schema, with `acceptable_categories` defaulting to `[expected_category]` for
 genuinely ambiguous emails), the registered `Slice` and `Provenance`
 vocabularies, JSONL storage kept sorted by id for reviewable diffs, and
 `validate_file`, which accumulates every problem in a file rather than stopping
-at the first. `cli.py` provides `validate` and `add`; `python -m regressor` with
-no arguments prints status and exits 0, which is what the container smoke check
-in CI depends on.
+at the first. `cli.py` provides `regressor dataset validate` and `regressor
+dataset add`, installed as a console script; commands are grouped under
+`dataset` so later sessions can add sibling groups without the top level
+becoming a flat pile of verbs. `python -m regressor` with no arguments prints
+status and exits 0, which is what the container smoke check in CI depends on.
+
+An empty dataset is a valid state, not an error: `regressor dataset validate`
+runs on an empty file, reports zero examples, and exits 0, which is what lets
+the tooling be committed before any case has been authored.
 
 Both `data/golden/dataset.jsonl` and `data/golden/annotations_secondary.jsonl`
 are committed empty. Cases are authored by a person through `add`; per the hard
