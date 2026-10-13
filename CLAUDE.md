@@ -145,7 +145,7 @@ the first prompt revision.
 Session 2 complete: golden dataset infrastructure - the container and tooling,
 not the data. `dataset.py` defines `GoldenExample` (the human-authored case
 schema, with `acceptable_categories` defaulting to `[expected_category]` for
-genuinely ambiguous emails), the registered `Slice` and `Provenance`
+genuinely ambiguous emails), the registered `Slice`, `Provenance`, and `Split`
 vocabularies, JSONL storage kept sorted by id for reviewable diffs, and
 `validate_file`, which accumulates every problem in a file rather than stopping
 at the first. `cli.py` provides `regressor dataset validate` and `regressor
@@ -167,6 +167,18 @@ existing case: it picks the id from the primary dataset and copies the email
 text, but deliberately hides the first annotator's category and summary, since
 showing them would anchor the second judgement and inflate the agreement number
 the file exists to measure.
+
+Two schema fields were added ahead of session 3, when the dataset itself gets
+authored. `reference_summary` is now optional: judged grading is the expensive
+tier, so only a subset of cases carry a reference, and a case without one is
+scored on category alone rather than counted as a tier-2 zero, which would drag
+the judged score down in proportion to how many cases lack a reference. `split`
+marks locked holdout membership and defaults to `dev`; `add` deliberately does
+not prompt for it, because the holdout is drawn deterministically in bulk once
+authoring is finished. Assigning it case by case while writing would let the
+holdout fill with whichever cases felt easy to write, which is the exact bias
+it exists to detect. `validate` now also reports split balance and how many
+cases carry a summary.
 
 **Not implemented yet**: the golden cases themselves, both grader tiers,
 baseline storage and comparison, the run report, Slack alerting, and the eval

@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from regressor.dataset import (
     DATASET_FILENAME,
     SECONDARY_FILENAME,
+    SPLITS,
     DatasetError,
     GoldenExample,
     append_example,
@@ -128,6 +129,35 @@ def test_whitespace_only_reference_summary_is_rejected() -> None:
         example(reference_summary="   ")
 
 
+def test_reference_summary_may_be_absent() -> None:
+    """Only a subset of cases carry a tier-2 reference; the rest are tier 1 only."""
+    row = record()
+    del row["reference_summary"]
+    assert GoldenExample.model_validate(row).reference_summary is None
+
+
+def test_an_absent_reference_summary_is_distinct_from_a_blank_one() -> None:
+    """None means never supplied; "" means supplied and empty, which is a typo."""
+    assert example(reference_summary=None).reference_summary is None
+    with pytest.raises(ValidationError, match="reference_summary is empty"):
+        example(reference_summary="")
+
+
+def test_split_defaults_to_dev() -> None:
+    """Holdout membership is assigned in bulk later, so authoring never sets it."""
+    assert example().split == "dev"
+
+
+def test_split_accepts_every_registered_value() -> None:
+    for name in SPLITS:
+        assert example(split=name).split == name
+
+
+def test_unregistered_split_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        example(split="test")
+
+
 def test_whitespace_only_email_body_is_rejected() -> None:
     with pytest.raises(ValidationError, match="email_body is empty"):
         example(email_body="  \n ")
@@ -149,11 +179,23 @@ def test_unknown_field_is_rejected() -> None:
         example(expected_catgeory="billing")
 
 
-def test_missing_notes_is_rejected() -> None:
+def test_notes_may_be_absent() -> None:
+    """An unremarkable case has nothing to explain; a forced note is filler."""
     payload = record()
     del payload["notes"]
-    with pytest.raises(ValidationError):
-        GoldenExample.model_validate(payload)
+    assert GoldenExample.model_validate(payload).notes is None
+
+
+def test_an_absent_note_is_distinct_from_a_blank_one() -> None:
+    """None means nothing to say; "" means a note was started and lost."""
+    assert example(notes=None).notes is None
+    with pytest.raises(ValidationError, match="notes is empty"):
+        example(notes="")
+
+
+def test_whitespace_only_notes_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="notes is empty"):
+        example(notes="   ")
 
 
 # --- ids -------------------------------------------------------------------
@@ -271,6 +313,31 @@ def test_validate_reports_an_empty_reference_summary(tmp_path: Path) -> None:
     assert any("reference_summary is empty" in message for message in report.errors)
 
 
+def test_validate_reports_an_empty_note(tmp_path: Path) -> None:
+    path = tmp_path / DATASET_FILENAME
+    path.write_text(f"{json.dumps(record(notes='  '))}\n", encoding="utf-8")
+
+    report = validate_file(path)
+    assert any("notes is empty" in message for message in report.errors)
+
+
+def test_validate_counts_cases_carrying_a_note(tmp_path: Path) -> None:
+    """The count exists so a dataset of unexplained cases is visible, not implied."""
+    path = tmp_path / DATASET_FILENAME
+    annotated = record(id="gold_0001")
+    bare = record(id="gold_0002")
+    del bare["notes"]
+    path.write_text(
+        f"{json.dumps(annotated)}\n{json.dumps(bare)}\n",
+        encoding="utf-8",
+    )
+
+    report = validate_file(path)
+    assert report.errors == []
+    assert report.total == 2
+    assert report.with_notes == 1
+
+
 def test_validate_counts_per_category_and_slice(tmp_path: Path) -> None:
     path = tmp_path / DATASET_FILENAME
     write_examples(
@@ -291,6 +358,23 @@ def test_validate_counts_per_category_and_slice(tmp_path: Path) -> None:
     assert report.per_slice["short"] == 2
     assert report.per_slice["typos"] == 1
     assert report.unsliced == 1
+
+
+def test_validate_counts_splits_and_summary_coverage(tmp_path: Path) -> None:
+    path = tmp_path / DATASET_FILENAME
+    rows = [
+        record(id="gold_0001", split="dev"),
+        record(id="gold_0002", split="dev"),
+        record(id="gold_0003", split="holdout"),
+    ]
+    del rows[1]["reference_summary"]
+    path.write_text("".join(f"{json.dumps(row)}\n" for row in rows), encoding="utf-8")
+
+    report = validate_file(path)
+
+    assert report.ok
+    assert report.per_split == {"dev": 2, "holdout": 1}
+    assert report.with_summary == 2
 
 
 def test_validate_flags_a_secondary_id_absent_from_the_primary(tmp_path: Path) -> None:

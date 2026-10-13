@@ -30,7 +30,22 @@ from regressor.contracts import Category
 # it names the same thing across every case: "typos" and "typo" as separate tags
 # would split one cohort into two undersized ones and quietly weaken the
 # per-slice regression signal.
-Slice = Literal["short", "typos", "mixed_language", "sarcastic", "ambiguous", "long"]
+# `uninformative_subject` and `mentions_brand` were added when the dataset was
+# authored: both are properties of the email that a classifier could plausibly
+# lean on, and both are decidable mechanically, so they can be tagged
+# consistently across every case rather than by eye. `mentions_brand` exists to
+# answer whether the model is keying on a company name instead of on the
+# request.
+Slice = Literal[
+    "short",
+    "typos",
+    "mixed_language",
+    "sarcastic",
+    "ambiguous",
+    "long",
+    "uninformative_subject",
+    "mentions_brand",
+]
 SLICES: tuple[Slice, ...] = (
     "short",
     "typos",
@@ -38,6 +53,8 @@ SLICES: tuple[Slice, ...] = (
     "sarcastic",
     "ambiguous",
     "long",
+    "uninformative_subject",
+    "mentions_brand",
 )
 
 Difficulty = Literal["easy", "medium", "hard"]
@@ -48,6 +65,16 @@ DIFFICULTIES: tuple[Difficulty, ...] = ("easy", "medium", "hard")
 # stay answerable later.
 Provenance = Literal["authored", "derived_from_public_corpus"]
 PROVENANCES: tuple[Provenance, ...] = ("authored", "derived_from_public_corpus")
+
+# Which half of the dataset a case belongs to. `dev` is what you iterate
+# against while tuning a prompt; `holdout` is locked and deliberately not
+# looked at, so it can answer the one question `dev` cannot - whether a gain
+# came from a better prompt or from fitting the cases you kept re-reading.
+# Splits are assigned deterministically once authoring is finished, never at
+# authoring time, so no case lands in the holdout because of how it felt to
+# write.
+Split = Literal["dev", "holdout"]
+SPLITS: tuple[Split, ...] = ("dev", "holdout")
 
 ID_PREFIX = "gold_"
 ID_WIDTH = 4
@@ -94,13 +121,32 @@ class GoldenExample(BaseModel):
         ),
     )
 
-    reference_summary: str = Field(min_length=1)
+    reference_summary: str | None = Field(
+        default=None,
+        description=(
+            "The tier-2 reference summary. Optional, because judged grading is the "
+            "expensive tier and only a subset of cases carry one. A case without a "
+            "reference is scored on category alone and is skipped by tier 2 rather "
+            "than counted as a zero, which would drag the judged score down in "
+            "proportion to how many cases lack a reference."
+        ),
+    )
     difficulty: Difficulty
     slices: tuple[Slice, ...] = ()
     provenance: Provenance
-    notes: str = Field(
-        min_length=1,
-        description="Why this case exists - the behaviour it pins down.",
+    split: Split = Field(
+        default="dev",
+        description="Locked holdout membership. Assigned in bulk after authoring, not by hand.",
+    )
+    notes: str | None = Field(
+        default=None,
+        description=(
+            "Why this case exists - the behaviour it pins down. Optional, for the "
+            "same reason `reference_summary` is: an unremarkable case has nothing "
+            "to say, and requiring a note for it produces filler that makes the "
+            "field useless on the cases that genuinely need one. An absent note is "
+            "a valid state; a present-but-blank one is a typo."
+        ),
     )
     annotator_id: str = Field(min_length=1)
 
@@ -134,8 +180,11 @@ class GoldenExample(BaseModel):
         # min_length=1 accepts "   ", which is empty for every purpose here.
         if not self.email_body.strip():
             raise ValueError("email_body is empty or whitespace only")
-        if not self.reference_summary.strip():
+        # An absent summary is a valid state; a present-but-blank one is a typo.
+        if self.reference_summary is not None and not self.reference_summary.strip():
             raise ValueError("reference_summary is empty or whitespace only")
+        if self.notes is not None and not self.notes.strip():
+            raise ValueError("notes is empty or whitespace only")
         return self
 
     def to_json_line(self) -> str:
@@ -267,7 +316,10 @@ class ValidationReport:
     per_slice: dict[str, int] = field(default_factory=dict)
     per_difficulty: dict[str, int] = field(default_factory=dict)
     per_annotator: dict[str, int] = field(default_factory=dict)
+    per_split: dict[str, int] = field(default_factory=dict)
     unsliced: int = 0
+    with_summary: int = 0
+    with_notes: int = 0
 
     @property
     def ok(self) -> bool:
@@ -336,6 +388,10 @@ def _named_invariant_errors(record: Any, line_no: int) -> list[tuple[str, str]]:
                 f"line {line_no}: reference_summary is empty or whitespace only",
             )
         )
+
+    note = record.get("notes")
+    if isinstance(note, str) and not note.strip():
+        found.append(("notes is empty", f"line {line_no}: notes is empty or whitespace only"))
 
     expected = record.get("expected_category")
     acceptable = record.get("acceptable_categories")
@@ -424,5 +480,8 @@ def validate_file(path: Path, known_ids: Sequence[str] | None = None) -> Validat
             name: sum(1 for e in examples if e.difficulty == name) for name in DIFFICULTIES
         },
         per_annotator=dict(sorted(Counter(e.annotator_id for e in examples).items())),
+        per_split={name: sum(1 for e in examples if e.split == name) for name in SPLITS},
         unsliced=sum(1 for example in examples if not example.slices),
+        with_summary=sum(1 for example in examples if example.reference_summary is not None),
+        with_notes=sum(1 for example in examples if example.notes is not None),
     )

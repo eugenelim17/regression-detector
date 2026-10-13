@@ -83,6 +83,16 @@ def _ask_nonempty(label: str, default: str | None = None) -> str:
         console.print("[red]This field is required.[/red]")
 
 
+def _ask_optional(label: str, hint: str) -> str | None:
+    """Read a field that is allowed to be absent, distinguishing blank from empty.
+
+    Returns None rather than "" so the stored row says the value was never
+    supplied, which is a different claim from supplying an empty one.
+    """
+    value = Prompt.ask(f"[bold]{label}[/bold] [dim]({hint})[/dim]", default="")
+    return value.strip() or None
+
+
 def _ask_category_list(label: str, default: Category) -> list[Category]:
     """Ask for the full set of labels that count as correct."""
     while True:
@@ -130,11 +140,15 @@ def _preview(example: GoldenExample) -> Panel:
     table.add_row("body", example.email_body)
     table.add_row("expected_category", example.expected_category)
     table.add_row("acceptable", ", ".join(example.acceptable_categories))
-    table.add_row("reference_summary", example.reference_summary)
+    table.add_row(
+        "reference_summary",
+        example.reference_summary or "[dim](none - tier 1 only)[/dim]",
+    )
     table.add_row("difficulty", example.difficulty)
     table.add_row("slices", ", ".join(example.slices) or "[dim](none)[/dim]")
     table.add_row("provenance", example.provenance)
-    table.add_row("notes", example.notes)
+    table.add_row("split", example.split)
+    table.add_row("notes", example.notes or "[dim](none)[/dim]")
     table.add_row("annotator_id", example.annotator_id)
     return Panel(table, title="about to append", border_style="cyan")
 
@@ -149,13 +163,15 @@ def _ask_judgement_fields(annotator_default: str | None) -> dict[str, Any]:
         Prompt.ask("[bold]expected_category[/bold]", choices=list(CATEGORIES)),
     )
     acceptable = _ask_category_list("acceptable_categories", expected)
-    reference_summary = _ask_nonempty("reference_summary")
+    reference_summary = _ask_optional(
+        "reference_summary", "blank to skip - the case is then graded on category only"
+    )
     difficulty = cast(
         "Difficulty",
         Prompt.ask("[bold]difficulty[/bold]", choices=list(DIFFICULTIES), default="medium"),
     )
     slices = _ask_slices()
-    notes = _ask_nonempty("notes [dim](why this case exists)[/dim]")
+    notes = _ask_optional("notes", "why this case exists - blank if there is nothing to say")
     annotator_id = _ask_nonempty("annotator_id", default=annotator_default)
     return {
         "expected_category": expected,
@@ -297,6 +313,16 @@ def _print_report(report: ValidationReport) -> None:
         console.print()
         console.print(_counts_table("per annotator", report.per_annotator, report.total))
         console.print()
+        console.print(_counts_table("per split", report.per_split, report.total))
+        share = report.with_summary / report.total * 100
+        console.print(
+            f"[dim]{report.with_summary} example(s) carry a reference summary "
+            f"({share:.0f}%) and are scored by tier 2.[/dim]"
+        )
+        console.print(
+            f"[dim]{report.with_notes} example(s) carry a note explaining why "
+            f"the case exists.[/dim]\n"
+        )
 
     if report.errors:
         table = Table(title="errors", title_justify="left", header_style="bold red")

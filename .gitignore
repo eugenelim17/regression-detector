@@ -31,3 +31,16 @@ htmlcov/
 .DS_Store
 .idea/
 .vscode/
+
+# Dataset authoring scratch. shortlist/keepers hold raw rows from the public
+# corpus; committing them would republish someone else's dataset under this
+# repo, which is exactly what derived_from_public_corpus + rewriting avoid.
+# triage.html embeds 349 of those same raw rows in its inlined JSON.
+shortlist.csv
+keepers.csv
+pass2-writing-sheet - pass2-writing-sheet.csv.csv
+triage.html
+
+# Superseded authoring scratch and working copies.
+harvest-sheet.csv
+Claude outputs/

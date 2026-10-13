@@ -85,6 +85,10 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101", "ANN201", "PLR2004"]  # asserts and magic numbers are the point
+# One-shot authoring scripts. stdout IS their interface, argv arity checks read
+# better inline than as named constants, and their logic is deliberately frozen:
+# the dataset is only reproducible if the step that produced it is unedited.
+"tools/*" = ["T201", "PLR2004", "PTH123", "SIM115", "SIM103"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["regressor"]
