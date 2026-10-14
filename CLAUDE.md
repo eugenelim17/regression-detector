@@ -159,7 +159,8 @@ runs on an empty file, reports zero examples, and exits 0, which is what lets
 the tooling be committed before any case has been authored.
 
 Both `data/golden/dataset.jsonl` and `data/golden/annotations_secondary.jsonl`
-are committed empty. Cases are authored by a person through `add`; per the hard
+were committed empty in session 2 - the primary file was filled in session 3,
+the secondary one is still empty. Cases are authored by a person; per the hard
 rule above, nothing in this repository generates example content.
 
 `add --secondary` records a second annotator's independent label for an
@@ -180,6 +181,77 @@ holdout fill with whichever cases felt easy to write, which is the exact bias
 it exists to detect. `validate` now also reports split balance and how many
 cases carry a summary.
 
-**Not implemented yet**: the golden cases themselves, both grader tiers,
-baseline storage and comparison, the run report, Slack alerting, and the eval
-runner - `add` and `validate` are the only CLI commands so far.
+Session 3 complete: the golden cases themselves. `data/golden/dataset.jsonl`
+holds 120 human-authored cases, `gold_0001` through `gold_0120`, every one of
+them `derived_from_public_corpus`. The situations come from the public Customer
+Support on Twitter dataset; the email text does not. Each case was picked by
+hand from a keyword-filtered shortlist, reduced to a short note of the
+situation, the ask and the tone, and then rewritten as an email from that note
+with the original tweet closed - because a tweet and a support email are
+different formats, and copying one in would have taught the classifier to read
+`@handle` addressing, hashtags, a 280-character ceiling and phrasing aimed at
+an audience rather than an inbox. No raw corpus row is committed anywhere in
+this repository; the intermediate files that hold them - `shortlist.csv`,
+`keepers.csv`, `triage.html`, `harvest-sheet.csv` - are gitignored, because
+committing them would republish someone else's dataset under this repo.
+
+Labels were assigned from the email text alone, in shuffled order, with the
+situation note and the shortlist's own category guess both hidden. Ground truth
+has to rest only on evidence the classifier will also see. That blindness
+caught a case whose intended label was not derivable from its email at all, an
+unlearnable label that would have scored as a permanent model failure in every
+future run and been indistinguishable from a real regression; it was relabelled
+to what its email supports. `acceptable_categories` is widened on the 32 cases
+where a second routing is genuinely defensible, so a reasonable answer is not
+counted wrong.
+
+The holdout and the judged subset are both drawn by hashing the case id with a
+fixed salt, not by a random seed, so `tools/build_golden.py` and
+`tools/pick_summaries.py` regenerate identical output from the same sheets and
+there is no seed to lose. The holdout is 24 cases - 20%, stratified by category
+to 6 billing / 7 technical / 6 account / 5 general - and both splits were
+assigned in bulk after authoring finished, never case by case while writing, so
+no case landed in the holdout because of how it felt to write. The holdout's
+one job is to distinguish a real prompt improvement from a score that rose
+because the dev cases had been read too many times, and it can only answer that
+while it stays unread: treat looking at those rows as spending a budget that
+does not refill. The judged subset is 50 cases stratified by split and by email
+length - by split because a holdout with no reference summaries says nothing
+about tier 2, and by length because summarising a 290-word email requires
+choosing which of several asks is the real one while a 25-word email does not.
+Nine of the 50 fall in the holdout, so that much of the holdout has been read
+once already, for authoring rather than for tuning.
+
+The authoring scripts live in `tools/` and are checked in deliberately: the
+dataset is only reproducible if the step that produced it is. Their logic
+should be treated as frozen for that reason, which is why `pyproject.toml`
+gives `tools/*` a `per-file-ignores` entry of the same kind `tests/*` already
+had - quieting a lint about `print` in a one-shot script whose stdout is its
+whole interface is preferable to editing the builder that the committed
+dataset is a function of. `docs/` keeps the labelling and summary-writing
+rules and the two authoring sheets as the audit trail for how the labels were
+produced; those contain only this repository's own prose.
+
+Two further schema changes landed with the data. `notes` is now optional,
+because an unremarkable case has nothing to explain and a required note
+collects filler that later readers learn to skip; 58 of the 120 carry one, and
+a note present but blank is still rejected. `uninformative_subject` and
+`mentions_brand` were added to the `Slice` vocabulary, both chosen because they
+are mechanically decidable from the email rather than a judgement call, which
+is what keeps slice membership stable across reviewers.
+
+What this dataset can and cannot detect is stated in the README rather than
+here, and should be read before any slice-level number from it is trusted. The
+short version: it is single-annotator and agreement was never measured; its
+length distribution is bimodal, so the length slice compares two clusters and
+cannot locate where degradation begins; `difficulty: hard` and the `ambiguous`
+slice select the same 32 rows by construction and must not both pass through
+one multiple-comparison correction; `typos` and `sarcastic` are registered tags
+with zero cases; and on 96 dev cases McNemar needs roughly six newly broken
+cases to reach significance at all, so a change that quietly degrades 3% of
+inputs is below this dataset's floor.
+
+**Not implemented yet**: both grader tiers, baseline storage and comparison,
+the run report, Slack alerting, and the eval runner - `add` and `validate` are
+still the only CLI commands. The 50 reference summaries are authored, so tier 2
+has the data it needs and no grader to consume it yet.
