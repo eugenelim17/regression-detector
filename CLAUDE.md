@@ -125,6 +125,13 @@ uv run regressor dataset validate           # check the golden dataset
 uv run regressor dataset validate --secondary
 uv run regressor dataset add                # author one case interactively
 uv run regressor dataset add --secondary    # second annotator's independent label
+
+# Evaluate. Defaults: the dev split, both tiers, cache on.
+uv run regressor run --prompt v1_baseline
+uv run regressor run --prompt v1_baseline --dry-run      # plan and cost only
+uv run regressor run --prompt v1_baseline --no-judge     # tier 1 only
+uv run regressor run --prompt v1_baseline --budget-usd 0.50
+uv run regressor run --prompt v1_baseline --samples 5 --no-cache
 ```
 
 Use `uv run <cmd>` rather than `pip`, a hand-rolled virtualenv, or a bare
@@ -251,7 +258,108 @@ with zero cases; and on 96 dev cases McNemar needs roughly six newly broken
 cases to reach significance at all, so a change that quietly degrades 3% of
 inputs is below this dataset's floor.
 
-**Not implemented yet**: both grader tiers, baseline storage and comparison,
-the run report, Slack alerting, and the eval runner - `add` and `validate` are
-still the only CLI commands. The 50 reference summaries are authored, so tier 2
-has the data it needs and no grader to consume it yet.
+Session 4 complete: the evaluation engine. `runner.py` runs a `PromptConfig`
+over a set of cases under a semaphore - 8 at a time by default, one permit per
+case rather than per provider call, so turning tier 2 on cannot silently double
+the load. Transient transport failures are retried with exponential backoff and
+full jitter, decided from the structured `error_type` and `status_code` now
+recorded on `ClassificationResult` rather than by matching on an error message
+that the provider is free to reword. A response that arrived but did not
+conform to the schema is deliberately never retried: that is a data point about
+the model, and asking again until it complies is the kind of quiet repair that
+would hide the regression this system exists to catch. Retrying lives in the
+runner and not in `classify.py` for the same reason - the feature under test
+does not retry itself.
+
+Responses are cached in SQLite, keyed on the prompt hash, the model snapshot,
+the rendered input, the sample index and the temperature, so re-running an
+unchanged prompt over an unchanged dataset costs nothing and the eval is
+cheap enough to run on every push. Temperature is in that key even though
+`content_hash` excludes it: without it a cached greedy answer would be served
+to a sampled run and every repeat would come back identical, silently
+reporting zero run-to-run variance - the one number a sampled run exists to
+measure. `--samples N` is how that variance baseline gets collected, which
+CLAUDE.md requires before any tier-2 threshold is chosen. Failures are cached
+too; re-asking next run would make a flaky provider look like a flaky prompt.
+
+Judge verdicts are cached separately, keyed on the judge snapshot, the rubric
+hash, the email, the reference and the candidate summary - all the things a
+verdict is a function of. The rubric hash is in that key for the same reason
+it exists at all: without it, a rubric edit would be served verdicts written
+under the old rubric, which is the quietest possible way to corrupt a tier-2
+baseline. Caching tier 1 alone is not enough to make a re-run cheap, because
+the judge is most of what a judged run costs; on the 96-case dev split a cold
+run is about $0.09 and a replay is $0.00. Only successful verdicts are stored.
+That asymmetry with the classification cache is deliberate: a failed
+classification is a measurement of the feature, while a failed judge call is
+infrastructure noise on the grading side, and caching it would freeze a
+provider hiccup into every future run of that case. The `cached` column on a
+result row means the unit reached the provider for nothing at all, neither
+call - a unit that replayed one and paid for the other is not a cache hit, and
+recording it as one is how a run under-reports what it spent. The spend a run
+reports comes from the budget guard, which books each call as it happens,
+rather than from the rows.
+
+Graders are registered by decorator, and each registration carries the metadata
+a report must not guess at: `tier` (1 deterministic, 2 judged), `gated`
+(whether a build may fail on it), `unit` (what the single `score` column means
+for that grader), and `kind`, which orders the two passes - `cost_usd` has to
+see what the judge call spent, so measurement graders run after quality ones.
+`category_match` scores against `acceptable_categories`, so a defensible
+second routing is not marked wrong; `parse_valid` tracks schema conformance as
+its own metric, because a wrong category and an unparsable response have
+different causes and folding them together would report a quality regression
+for an outage; `latency_ms` and `cost_usd` are recorded and never gated, since
+a slower run is not a worse classifier. A grader returning None means "not
+applicable", which is not the same as zero.
+
+Tier 2 declines to score in three distinguishable ways, and the distinction is
+the design. A case with no reference summary is skipped - a missing reference
+is a property of the dataset, not a fault of the model. A case where the model
+produced no summary is scored at the floor, because skipping those would hand
+a prompt that fails to parse half its inputs a *higher* judged mean than one
+that answers everything, as only its survivors would be judged. A failed judge
+call is excluded and reported as lost coverage instead, since a provider
+hiccup on the grading side is not evidence about the feature. The judge itself
+is pinned to its own dated snapshot, separate from the model under test and
+defaulting to a different family, because a judge that shares the model shares
+its blind spots. Its rubric is hashed along with the response schema, so a
+rubric edit is a visible tier-2 baseline reset; and a verdict that arrives
+without a reason is recorded as a judge failure rather than as a score, since
+a bare 1-5 cannot be reviewed by a person.
+
+`store.py` keeps one row per (run, case, sample, grader) and computes every
+aggregate on read. No column holds a mean, a pass rate or a delta: a stored
+aggregate is a second copy of the truth that goes stale the moment a grader is
+fixed, and the staleness is invisible because both numbers look authoritative.
+The run row records what produced the scores - prompt id and hash, model
+snapshot, judge snapshot, dataset hash, git sha - and the sha carries a
+`-dirty` suffix when the tree was not clean, because a bare sha recorded from
+a dirty tree names a commit whose contents are not what ran. The dataset hash
+covers the cases that actually ran, so a dev-only run and a full run are
+visibly different evaluations rather than two numbers that look comparable.
+Rows are committed as they are produced, so a run that dies halfway keeps the
+rows it already paid for. The database is gitignored: it is per-machine state
+holding nothing a report cannot recompute.
+
+`pricing.py` is a hand-maintained table of per-snapshot rates, and an unknown
+snapshot is an absence rather than a default. `cost_usd` then records 0.0 with
+a reason saying the figure is incomplete, while `--budget-usd` refuses to start
+at all - a recorded cost may have a hole in it, a spend guarantee may not. The
+ceiling reserves each call's estimate before issuing it and reconciles against
+the provider's real token counts afterwards, so eight concurrent calls cannot
+each see the same low total and all pass the check. Passing it stops new calls,
+keeps what was already graded, and records the run as `aborted`, never
+`complete`, so a partial run can never be mistaken for a baseline. On the CLI,
+`--split` defaults to `dev` and reading the holdout prints what it costs;
+`run` reports the two tiers in separate tables and exits 0 on any completed
+run, because failing a build needs a baseline to compare against and a
+threshold picked by feel is exactly what the two-tier rule forbids.
+
+**Not implemented yet**: baseline storage and comparison, the run report, and
+Slack alerting - `dataset` and `run` are the CLI commands that exist. Runs are
+recorded with everything a comparison needs (`latest_complete_run` is already
+there), but nothing yet reads two runs, applies McNemar to the tier-1
+discordant pairs, or decides that a delta is a regression. The secondary
+annotation file is still empty, so inter-annotator agreement remains unmeasured
+and is listed in the README as an accepted limitation.

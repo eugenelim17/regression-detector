@@ -89,7 +89,13 @@ def compute_content_hash(system_prompt: str, few_shot_examples: Sequence[FewShot
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _assert_pinned(model_snapshot: str, source: Path | str) -> None:
+def assert_pinned_snapshot(model_snapshot: str, source: Path | str) -> None:
+    """Refuse a model id that is not a dated snapshot.
+
+    Public because the judge is pinned under the same rule as the feature
+    model: a judge that the provider can repoint silently invalidates every
+    tier-2 baseline without a commit to point at.
+    """
     tail = model_snapshot[-_PINNED_SNAPSHOT_SUFFIX_LEN:]
     dated = (
         len(model_snapshot) > _PINNED_SNAPSHOT_SUFFIX_LEN
@@ -134,7 +140,7 @@ def load_prompt(path: Path) -> PromptConfig:
     except ValidationError as exc:
         raise PromptError(f"{path}: {exc}") from exc
 
-    _assert_pinned(parsed.model_snapshot, path)
+    assert_pinned_snapshot(parsed.model_snapshot, path)
 
     examples = tuple(parsed.few_shot_examples)
     return PromptConfig(

@@ -110,3 +110,15 @@ class ClassificationResult(BaseModel):
     model_snapshot: str
     content_hash: str
     error: str | None = None
+    # The error, split into the two parts a caller can branch on. The message
+    # above is for a human reading a report; these are for the runner deciding
+    # whether to retry. Sniffing a rate limit out of `error` with a substring
+    # match would silently stop retrying the day the provider rewords it.
+    error_type: str | None = Field(
+        default=None,
+        description="Exception class name when the call failed, e.g. 'RateLimitError'.",
+    )
+    status_code: int | None = Field(
+        default=None,
+        description="HTTP status when the provider supplied one. None for transport errors.",
+    )

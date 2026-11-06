@@ -90,6 +90,15 @@ ignore = [
 # the dataset is only reproducible if the step that produced it is unedited.
 "tools/*" = ["T201", "PLR2004", "PTH123", "SIM115", "SIM103"]
 
+[tool.ruff.lint.pylint]
+# PLR0913 counts keyword-only parameters, and the eval engine's entry points are
+# deliberately keyword-only: `run_eval(examples, config, store=..., settings=...,
+# client=..., sleep=...)` is clearer at the call site than one options bag that
+# exists only to satisfy an argument count, and the injected `client`, `sleep`
+# and `random_fraction` seams are what keep the retry path testable without a
+# live provider.
+max-args = 10
+
 [tool.ruff.lint.isort]
 known-first-party = ["regressor"]
 

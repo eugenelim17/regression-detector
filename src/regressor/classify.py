@@ -103,6 +103,8 @@ async def classify(
     prompt_tokens = 0
     completion_tokens = 0
     error: str | None = None
+    error_type: str | None = None
+    status_code: int | None = None
 
     started = time.perf_counter()
     try:
@@ -117,6 +119,11 @@ async def classify(
         # rather than returning; they are data points, not build breakers.
         latency_ms = _elapsed_ms(started)
         error = f"{type(exc).__name__}: {exc}"
+        # Recorded, not acted on. Deciding what to do about a 429 belongs to
+        # the runner; this module's contract is to report what happened.
+        error_type = type(exc).__name__
+        raw_status = getattr(exc, "status_code", None)
+        status_code = raw_status if isinstance(raw_status, int) else None
     else:
         latency_ms = _elapsed_ms(started)
         if completion.usage is not None:
@@ -145,6 +152,8 @@ async def classify(
         model_snapshot=config.model_snapshot,
         content_hash=config.content_hash,
         error=error,
+        error_type=error_type,
+        status_code=status_code,
     )
 
 

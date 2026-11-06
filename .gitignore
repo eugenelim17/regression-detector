@@ -3,9 +3,12 @@
 .env.*
 !.env.example
 
-# Local eval state and caches
+# Local eval state and caches. The run log is a per-machine artifact: it holds
+# response bodies, token counts and spend, and two developers' logs would
+# conflict on every row without saying anything a report could not recompute.
 *.db
 *.sqlite3
+.regressor/
 .cache/
 
 # Generated reports (the HTML render is an artifact, not source)
