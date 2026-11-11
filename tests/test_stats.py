@@ -1,0 +1,417 @@
+"""Tests for the calibration statistics.
+
+Checked against values computed by hand rather than against the
+implementation's own output. A statistics module that is only tested for
+self-consistency will happily agree with its own mistake, and this is the one
+module in the project where a wrong number would look most authoritative.
+"""
+
+import pytest
+
+from regressor.stats import (
+    bootstrap_se_of_mean,
+    cohen_kappa,
+    independence_discordant_rate,
+    interpret_kappa,
+    mcnemar_p_value,
+    mde_mcnemar,
+    mde_paired_bootstrap,
+    min_flips_for_significance,
+    nearest_rank_percentile,
+    summarise_repeats,
+)
+
+SCORES = (1, 2, 3, 4, 5)
+CATEGORIES = ("billing", "technical", "account", "general")
+
+
+# --- Cohen's kappa ----------------------------------------------------------
+
+
+def test_unweighted_kappa_matches_a_hand_computed_example() -> None:
+    """Counts [[20, 5], [10, 15]]: po = 0.70, pe = 0.50, kappa = 0.40."""
+    first = ["yes"] * 25 + ["no"] * 25
+    second = ["yes"] * 20 + ["no"] * 5 + ["yes"] * 10 + ["no"] * 15
+
+    result = cohen_kappa(first, second, ("yes", "no"))
+
+    assert result.n == 50
+    assert result.raw_agreement == pytest.approx(0.70)
+    assert result.kappa == pytest.approx(0.40)
+
+
+def test_quadratic_kappa_matches_a_hand_computed_example() -> None:
+    """Pairs (1,1), (1,2), (3,3), (3,1) over categories 1-3.
+
+    Observed weighted disagreement 0.3125, expected 0.4375, so kappa is
+    1 - 0.3125/0.4375 = 0.2857...
+    """
+    human = [1, 1, 3, 3]
+    judge = [1, 2, 3, 1]
+
+    result = cohen_kappa(human, judge, (1, 2, 3), weighting="quadratic")
+
+    assert result.observed_disagreement == pytest.approx(0.3125)
+    assert result.expected_disagreement == pytest.approx(0.4375)
+    assert result.kappa == pytest.approx(0.2857142857, abs=1e-9)
+
+
+def test_quadratic_weighting_forgives_being_one_point_out() -> None:
+    """The reason to use it on an ordinal scale: 4-vs-5 is not 1-vs-5.
+
+    One item disagrees in both cases; only the distance differs.
+    """
+    human = [1, 2, 3, 4, 5, 5]
+    near = cohen_kappa(human, [1, 2, 3, 4, 5, 4], SCORES, weighting="quadratic")
+    far = cohen_kappa(human, [1, 2, 3, 4, 5, 1], SCORES, weighting="quadratic")
+
+    assert near.kappa is not None
+    assert far.kappa is not None
+    assert near.kappa > far.kappa
+    assert near.observed_disagreement < far.observed_disagreement
+
+
+def test_perfect_agreement_is_one() -> None:
+    result = cohen_kappa([1, 3, 5, 2], [1, 3, 5, 2], SCORES, weighting="quadratic")
+    assert result.kappa == pytest.approx(1.0)
+    assert result.raw_agreement == 1.0
+    assert result.within_one == 1.0
+
+
+def test_kappa_is_undefined_when_both_raters_used_one_category() -> None:
+    """Perfect raw agreement, no information. Reporting 1.0 would be a lie.
+
+    This is the common case on a good prompt, where judged scores pile up on 5.
+    """
+    result = cohen_kappa([5, 5, 5], [5, 5, 5], SCORES, weighting="quadratic")
+
+    assert result.kappa is None
+    assert result.raw_agreement == 1.0
+    assert result.undefined_reason is not None
+    assert "single category" in result.undefined_reason
+    assert result.interpretation.startswith("undefined")
+
+
+def test_chance_level_agreement_is_about_zero() -> None:
+    first = ["yes", "yes", "no", "no"]
+    second = ["yes", "no", "yes", "no"]
+    result = cohen_kappa(first, second, ("yes", "no"))
+    assert result.kappa == pytest.approx(0.0)
+
+
+def test_systematic_disagreement_is_negative() -> None:
+    result = cohen_kappa(["yes", "no", "yes", "no"], ["no", "yes", "no", "yes"], ("yes", "no"))
+    assert result.kappa is not None
+    assert result.kappa < 0
+    assert result.interpretation == "worse than chance"
+
+
+def test_an_unused_category_does_not_move_an_unweighted_kappa() -> None:
+    """A category with no marginal contributes to neither observed nor expected.
+
+    Worth pinning down, because it is the opposite of what "declaring the
+    categories changes the chance baseline" would suggest: for the unweighted
+    coefficient it does not. What declaring them buys is a confusion matrix of
+    fixed shape, so an unused category shows up as a row of zeros instead of
+    disappearing.
+    """
+    human = ["billing", "billing", "technical"]
+    judge = ["billing", "technical", "technical"]
+
+    declared = cohen_kappa(human, judge, CATEGORIES)
+    narrow = cohen_kappa(human, judge, ("billing", "technical"))
+
+    assert declared.kappa == pytest.approx(0.4)
+    assert declared.kappa == narrow.kappa
+    assert declared.categories == CATEGORIES
+    assert len(declared.confusion) == 4
+    assert declared.confusion[2] == (0, 0, 0, 0)
+
+
+def test_the_declared_scale_size_does_move_a_weighted_kappa() -> None:
+    """Quadratic weights are scaled by (k-1)^2, so the scale length matters."""
+    five = cohen_kappa([1, 2, 3], [1, 3, 3], SCORES, weighting="quadratic")
+    three = cohen_kappa([1, 2, 3], [1, 3, 3], (1, 2, 3), weighting="quadratic")
+
+    assert five.observed_disagreement != three.observed_disagreement
+
+
+def test_the_confusion_matrix_records_the_shape_of_the_disagreement() -> None:
+    """The coefficient cannot distinguish a biased rater from a noisy one."""
+    result = cohen_kappa([3, 3, 3, 3], [4, 4, 4, 4], SCORES, weighting="quadratic")
+
+    # Row 3 (index 2), column 4 (index 3) holds all four items.
+    assert result.confusion[2][3] == 4
+    assert result.within_one == 1.0
+
+
+def test_no_overlap_is_undefined_rather_than_an_error() -> None:
+    result = cohen_kappa([], [], SCORES)
+    assert result.n == 0
+    assert result.kappa is None
+    assert result.undefined_reason == "no overlapping items to compare"
+
+
+def test_mismatched_rater_lengths_are_refused() -> None:
+    with pytest.raises(ValueError, match="lengths differ"):
+        cohen_kappa([1, 2], [1], SCORES)
+
+
+def test_a_rating_outside_the_registered_categories_is_refused() -> None:
+    with pytest.raises(ValueError, match="outside the registered categories"):
+        cohen_kappa([9], [1], SCORES)
+
+
+@pytest.mark.parametrize(
+    ("kappa", "expected"),
+    [
+        (None, "undefined - see the reason recorded alongside it"),
+        (-0.1, "worse than chance"),
+        (0.10, "slight"),
+        (0.30, "fair"),
+        (0.50, "moderate"),
+        (0.70, "substantial"),
+        (0.90, "almost perfect"),
+        (1.00, "almost perfect"),
+    ],
+)
+def test_interpretation_bands(kappa: float | None, expected: str) -> None:
+    assert interpret_kappa(kappa) == expected
+
+
+# --- McNemar ----------------------------------------------------------------
+
+
+def test_six_one_directional_flips_is_the_significance_floor() -> None:
+    """2 x 0.5^6 = 0.03125, and five flips give 0.0625."""
+    assert mcnemar_p_value(6, 0) == pytest.approx(0.03125)
+    assert mcnemar_p_value(5, 0) == pytest.approx(0.0625)
+    assert min_flips_for_significance() == 6
+
+
+def test_no_discordant_pairs_means_no_evidence() -> None:
+    assert mcnemar_p_value(0, 0) == 1.0
+
+
+def test_balanced_discordance_means_no_evidence() -> None:
+    assert mcnemar_p_value(5, 5) == 1.0
+
+
+def test_the_test_is_symmetric_in_direction() -> None:
+    assert mcnemar_p_value(8, 2) == mcnemar_p_value(2, 8)
+
+
+def test_significance_turns_over_sharply_at_small_discordant_counts() -> None:
+    """2x(1+8)/256 = 0.070 against 2x(1+9)/512 = 0.039.
+
+    One extra flipped case decides it, which is why the exact test is used
+    rather than the chi-square approximation at these counts.
+    """
+    assert mcnemar_p_value(7, 1) == pytest.approx(0.0703125)
+    assert mcnemar_p_value(8, 1) == pytest.approx(0.0390625)
+    assert mcnemar_p_value(7, 1) > 0.05 > mcnemar_p_value(8, 1)
+
+
+# --- minimum detectable effect, tier 1 --------------------------------------
+
+
+def test_independence_discordant_rate_is_two_p_q() -> None:
+    assert independence_discordant_rate(0.875) == pytest.approx(0.21875)
+
+
+def test_a_bigger_dataset_detects_a_smaller_change() -> None:
+    small = mde_mcnemar(96, pass_rate=0.875)
+    large = mde_mcnemar(960, pass_rate=0.875)
+
+    assert small.effect_pass_rate_points is not None
+    assert large.effect_pass_rate_points is not None
+    assert large.effect_pass_rate_points < small.effect_pass_rate_points
+
+
+def test_the_mde_carries_the_assumption_that_produced_it() -> None:
+    assumed = mde_mcnemar(96, pass_rate=0.875)
+    supplied = mde_mcnemar(96, pass_rate=0.875, discordant_rate=0.10)
+
+    assert "unrelated" in assumed.discordant_rate_source
+    assert supplied.discordant_rate_source == "supplied"
+    assert assumed.discordant_rate == pytest.approx(0.21875)
+
+
+def test_the_assumed_discordant_rate_is_not_a_safe_bound_in_either_direction() -> None:
+    """More noise means a larger MDE - but too little means none at all.
+
+    At a moderate rate, assuming independence inflates the rate and so
+    overstates the effect you need. At a very low rate the effect is capped by
+    the rate itself and this n cannot resolve anything, so the same assumption
+    understates the difficulty instead. Neither direction is uniformly safe,
+    which is why the rate should be measured rather than assumed.
+    """
+    very_low = mde_mcnemar(96, pass_rate=0.875, discordant_rate=0.05)
+    moderate = mde_mcnemar(96, pass_rate=0.875, discordant_rate=0.10)
+    assumed = mde_mcnemar(96, pass_rate=0.875)
+
+    assert very_low.effect_pass_rate_points is None
+    assert moderate.effect_pass_rate_points is not None
+    assert assumed.effect_pass_rate_points is not None
+    assert moderate.effect_pass_rate_points < assumed.effect_pass_rate_points
+
+
+def test_the_effect_never_exceeds_the_discordant_rate() -> None:
+    """Every discordant pair pointing one way is the largest effect possible."""
+    result = mde_mcnemar(96, pass_rate=0.875, discordant_rate=0.10)
+    assert result.effect_pass_rate_points is not None
+    assert result.effect_pass_rate_points <= 0.10
+
+
+def test_an_underpowered_dataset_says_so_instead_of_guessing() -> None:
+    result = mde_mcnemar(5, pass_rate=0.875, discordant_rate=0.02)
+    assert result.effect_pass_rate_points is None
+    assert result.note is not None
+    assert "no effect is detectable" in result.note
+
+
+def test_the_significance_floor_travels_with_the_mde() -> None:
+    assert mde_mcnemar(96, pass_rate=0.875).min_flips_for_significance == 6
+
+
+def test_the_effect_is_also_reported_in_cases() -> None:
+    result = mde_mcnemar(96, pass_rate=0.875)
+    assert result.effect_pass_rate_points is not None
+    assert result.effect_cases == pytest.approx(result.effect_pass_rate_points * 96)
+
+
+@pytest.mark.parametrize(("n", "rate"), [(0, 0.2), (-1, 0.2)])
+def test_a_meaningless_n_is_refused(n: int, rate: float) -> None:
+    with pytest.raises(ValueError, match="n must be positive"):
+        mde_mcnemar(n, pass_rate=0.875, discordant_rate=rate)
+
+
+def test_a_meaningless_discordant_rate_is_refused() -> None:
+    with pytest.raises(ValueError, match="discordant_rate"):
+        mde_mcnemar(96, pass_rate=0.875, discordant_rate=0.0)
+
+
+# --- minimum detectable effect, tier 2 --------------------------------------
+
+
+def test_the_bootstrap_se_is_about_the_analytic_one() -> None:
+    values = [4.0, 5.0, 3.0, 5.0, 4.0, 5.0, 4.0, 2.0, 5.0, 4.0]
+    analytic = (sum((value - 4.1) ** 2 for value in values) / 9) ** 0.5 / len(values) ** 0.5
+
+    assert bootstrap_se_of_mean(values, resamples=4000, seed=1) == pytest.approx(analytic, rel=0.15)
+
+
+def test_the_bootstrap_is_seeded_so_the_figure_does_not_move() -> None:
+    values = [4.0, 5.0, 3.0, 5.0]
+    assert bootstrap_se_of_mean(values, seed=7) == bootstrap_se_of_mean(values, seed=7)
+
+
+def test_an_empty_sample_cannot_be_bootstrapped() -> None:
+    with pytest.raises(ValueError, match="empty sample"):
+        bootstrap_se_of_mean([])
+
+
+def test_counting_judge_noise_widens_the_detectable_effect() -> None:
+    scores = [5.0, 4.0, 5.0, 3.0, 5.0, 4.0, 5.0, 5.0]
+    cases_only = mde_paired_bootstrap(len(scores), case_scores=scores)
+    with_judge = mde_paired_bootstrap(len(scores), case_scores=scores, judge_run_sd=0.05)
+
+    assert cases_only.effect_points is not None
+    assert with_judge.effect_points is not None
+    assert with_judge.effect_points > cases_only.effect_points
+    assert "no measured noise floor" in cases_only.correlation_assumption
+
+
+def test_the_judge_component_counts_both_runs() -> None:
+    """Two runs each contribute the run-to-run sd, hence the sqrt(2)."""
+    result = mde_paired_bootstrap(40, judge_run_sd=0.1)
+    assert result.paired_se == pytest.approx(0.1 * 2**0.5)
+
+
+def test_a_missing_variance_estimate_is_reported_not_invented() -> None:
+    result = mde_paired_bootstrap(40)
+    assert result.effect_points is None
+    assert result.note is not None
+    assert "no variance estimate available" in result.note
+
+
+def test_the_multiplier_is_the_standard_two_sided_eighty_percent_power_one() -> None:
+    result = mde_paired_bootstrap(40, judge_run_sd=0.1)
+    assert result.effect_points is not None
+    assert result.paired_se is not None
+    # z(0.975) + z(0.80) = 1.95996 + 0.84162
+    assert result.effect_points / result.paired_se == pytest.approx(2.80158, abs=1e-4)
+
+
+# --- repeat summaries -------------------------------------------------------
+
+
+def test_summarise_repeats_reports_the_spread() -> None:
+    summary = summarise_repeats([0.875, 0.885, 0.865, 0.875])
+
+    assert summary.n == 4
+    assert summary.mean == pytest.approx(0.875)
+    assert summary.sd == pytest.approx(0.0081649658, abs=1e-9)
+    assert summary.minimum == 0.865
+    assert summary.maximum == 0.885
+    assert summary.span == pytest.approx(0.02)
+
+
+def test_one_repeat_has_no_spread_rather_than_an_undefined_one() -> None:
+    summary = summarise_repeats([0.9])
+    assert summary.n == 1
+    assert summary.sd == 0.0
+    assert summary.span == 0.0
+
+
+def test_no_repeats_summarises_to_empty() -> None:
+    assert summarise_repeats([]).n == 0
+
+
+def test_percentiles_are_real_observations() -> None:
+    values = [0.1, 0.2, 0.3, 0.4, 0.9]
+    assert nearest_rank_percentile(values, 0.5) == 0.3
+    assert nearest_rank_percentile(values, 0.95) == 0.9
+    assert nearest_rank_percentile(values, 0.0) == 0.1
+
+
+def test_a_perfect_pass_rate_cannot_imply_a_discordant_rate() -> None:
+    """2p(1-p) is zero at p=1, which is a reason to say so, not to crash.
+
+    A tiny or perfectly-scored sample is a legitimate state - the first smoke
+    run of a new prompt lands there.
+    """
+    result = mde_mcnemar(1, pass_rate=1.0)
+
+    assert result.discordant_rate == 0.0
+    assert result.effect_pass_rate_points is None
+    assert result.note is not None
+    assert "--discordant-rate" in result.note
+
+
+def test_a_supplied_discordant_rate_is_still_validated() -> None:
+    with pytest.raises(ValueError, match="discordant_rate"):
+        mde_mcnemar(96, pass_rate=1.0, discordant_rate=0.0)
+
+
+def test_one_judged_case_has_no_case_variance_rather_than_nan() -> None:
+    """std(ddof=1) over one observation is a division by zero.
+
+    Left unguarded it produces nan, and nan printed to four decimal places
+    looks exactly like a measurement.
+    """
+    result = mde_paired_bootstrap(1, case_scores=[5.0])
+
+    assert result.case_sd is None
+    assert result.case_se is None
+    assert result.effect_points is None
+    assert result.note is not None
+    assert "at least two" in result.note
+
+
+def test_one_judged_case_with_a_noise_floor_still_reports_the_judge_component() -> None:
+    result = mde_paired_bootstrap(1, case_scores=[5.0], judge_run_sd=0.05)
+
+    assert result.case_se is None
+    assert result.effect_points is not None
+    assert "judge noise only" in result.correlation_assumption

@@ -33,7 +33,7 @@ from regressor.runner import (
     run_eval,
     with_samples,
 )
-from regressor.store import Store, connect
+from regressor.store import KIND_CALIBRATION, KIND_EVAL, Store, connect
 from tests.factories import MODEL, UNPRICED_MODEL, golden, prompt_config
 from tests.stubs import (
     StubProvider,
@@ -897,3 +897,80 @@ async def test_a_ceiling_stops_a_judge_only_spend(store: Store) -> None:
     assert provider.feature_calls == 0
     assert provider.judge_calls < 6
     assert summary.units_skipped > 0
+
+
+async def test_an_eval_run_is_recorded_as_a_baseline_candidate(store: Store) -> None:
+    summary = await evaluate(store, StubProvider(feature=[classification()]), [golden()])
+
+    record = store.fetch_run(summary.run_id)
+    assert record is not None
+    assert record.kind == KIND_EVAL
+    assert (
+        store.latest_complete_run(
+            prompt_config().content_hash, MODEL, dataset_hash=record.dataset_hash
+        )
+        is not None
+    )
+
+
+async def test_a_calibration_repeat_does_not_overwrite_the_response_cache(
+    store: Store,
+) -> None:
+    """Otherwise one arbitrary repeat defines what every later cached eval sees.
+
+    Measured for real: a noise-floor run ended on the unlucky answer for one
+    case, and the next cached baseline read a percentage point lower as a
+    result.
+    """
+    examples = [golden("gold_0001")]
+    await evaluate(
+        store,
+        StubProvider(feature=[classification(category="billing")]),
+        examples,
+        settings=RunnerConfig(judge=None),
+    )
+
+    await run_eval(
+        examples,
+        prompt_config(),
+        store=store,
+        settings=RunnerConfig(judge=None, use_cache=False, kind=KIND_CALIBRATION),
+        client=StubProvider(feature=[classification(category="general")]).client,
+        sleep=no_sleep,
+    )
+
+    replay = StubProvider(feature=[classification(category="technical")])
+    summary = await evaluate(store, replay, examples)
+
+    assert replay.feature_calls == 0
+    rows = store.fetch_results(summary.run_id, "category_match")
+    assert '"category":"billing"' in rows[0].raw_output.replace(" ", "")
+
+
+async def test_a_calibration_repeat_does_not_replay_judge_verdicts(store: Store) -> None:
+    """Replaying them would make the judge look perfectly deterministic.
+
+    Which is the quantity the noise floor exists to measure.
+    """
+    examples = [golden("gold_0001", reference_summary="A reference.")]
+    judged = RunnerConfig(judge=JudgeConfig())
+    await evaluate(
+        store,
+        StubProvider(feature=[classification()], judge=[verdict(score=5)]),
+        examples,
+        settings=judged,
+    )
+
+    provider = StubProvider(feature=[classification()], judge=[verdict(score=3)])
+    summary = await run_eval(
+        examples,
+        prompt_config(),
+        store=store,
+        settings=RunnerConfig(judge=JudgeConfig(), use_cache=False, kind=KIND_CALIBRATION),
+        client=provider.client,
+        sleep=no_sleep,
+    )
+
+    assert provider.judge_calls == 1
+    assert summary.judge_cache_hits == 0
+    assert store.aggregate_grader(summary.run_id, "summary_quality").mean_score == 3.0

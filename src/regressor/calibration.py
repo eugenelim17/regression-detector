@@ -1,0 +1,795 @@
+"""Calibrating the instruments: the judge, the annotators, and the noise floor.
+
+Every number this project reports comes out of a measuring device - a model, a
+rubric, a person labelling cases - and none of those devices is accurate by
+assumption. This module measures them, so that a later threshold can be
+justified by something other than feel. CLAUDE.md requires exactly that for
+tier 2, and the same logic applies to tier 1: a dataset that cannot see a
+three-point change should not be used to make three-point claims.
+
+Four measurements, each answering a question that the eval itself cannot:
+
+- **the judge** against human labels, as quadratic-weighted kappa. Does the
+  cheap grader agree with the expensive one?
+- **the annotators** against each other. Is the ground truth itself stable?
+- **the noise floor**, by running an unchanged config repeatedly. How much does
+  a score move when nothing changed?
+- **the minimum detectable effect**, from the above. What is the smallest real
+  change this setup could notice?
+
+Two design points worth stating.
+
+**A human label is about one specific summary, not about a case.** Summaries
+change when the prompt changes, and a label written against last month's
+wording says nothing about this month's. Labels are therefore fingerprinted by
+the exact text that was judged, and a label whose fingerprint is absent from
+the run being calibrated is reported as stale rather than silently reused.
+
+**An absent measurement is a state, not an error.** No human labels yet, or an
+empty secondary annotation file, produces a section marked `unmeasured` with
+the reason and the command that would fix it. Writing a zero there, or omitting
+the section, would both read as a result.
+"""
+
+import hashlib
+import json
+import os
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Self
+
+from openai import AsyncOpenAI
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from regressor.contracts import CATEGORIES, PromptConfig
+from regressor.dataset import ID_PATTERN, GoldenExample, load_examples, parse_id
+from regressor.graders import REGISTRY
+from regressor.judge import MAX_SCORE, MIN_SCORE
+from regressor.runner import STATUS_COMPLETE, RunnerConfig, run_eval
+from regressor.stats import (
+    ALPHA,
+    POWER,
+    BootstrapMde,
+    KappaResult,
+    McNemarMde,
+    RepeatSummary,
+    cohen_kappa,
+    mde_mcnemar,
+    mde_paired_bootstrap,
+    summarise_repeats,
+)
+from regressor.store import KIND_CALIBRATION, Store
+
+_CALIBRATION_DIR_ENV = "REGRESSOR_CALIBRATION_DIR"
+HUMAN_LABELS_FILENAME = "human_labels.jsonl"
+REPORT_RELPATH = Path("reports") / "calibration.json"
+
+REPORT_SCHEMA_VERSION = 1
+
+SECTION_JUDGE = "judge"
+SECTION_ANNOTATORS = "annotators"
+SECTION_NOISE_FLOOR = "noise_floor"
+SECTION_MDE = "mde"
+SECTIONS = (SECTION_JUDGE, SECTION_ANNOTATORS, SECTION_NOISE_FLOOR, SECTION_MDE)
+
+STATUS_MEASURED = "measured"
+STATUS_UNMEASURED = "unmeasured"
+
+# Two repeats give a spread; fewer than three make the standard deviation of
+# that spread an anecdote rather than an estimate, so the report says so.
+MIN_REPEATS = 2
+REPEATS_FOR_A_CREDIBLE_SD = 3
+
+SCORE_CATEGORIES: tuple[int, ...] = tuple(range(MIN_SCORE, MAX_SCORE + 1))
+
+
+class CalibrationError(ValueError):
+    """A calibration input is missing or cannot be trusted."""
+
+
+# --- paths ------------------------------------------------------------------
+
+
+def default_calibration_dir() -> Path:
+    override = os.environ.get(_CALIBRATION_DIR_ENV)
+    return Path(override) if override else Path.cwd() / "data" / "calibration"
+
+
+def human_labels_path(calibration_dir: Path | None = None) -> Path:
+    directory = calibration_dir if calibration_dir is not None else default_calibration_dir()
+    return directory / HUMAN_LABELS_FILENAME
+
+
+def default_report_path() -> Path:
+    return Path.cwd() / REPORT_RELPATH
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def summary_fingerprint(summary: str) -> str:
+    """Identity of one candidate summary.
+
+    Whitespace-normalised so that a reformat does not invalidate a label, but
+    otherwise exact: a reworded summary is a different thing to judge, and a
+    label written against the old wording must not be counted as agreement
+    with the new one.
+    """
+    return hashlib.sha256(" ".join(summary.split()).encode("utf-8")).hexdigest()
+
+
+# --- human labels -----------------------------------------------------------
+
+
+class HumanLabel(BaseModel):
+    """One person's 1-5 score for one specific candidate summary.
+
+    The candidate text is stored alongside the fingerprint, not just the hash.
+    A calibration record whose inputs cannot be read back is not auditable, and
+    the whole point of this file is to be the thing that checks the judge.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    example_id: str = Field(pattern=ID_PATTERN)
+    summary_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    candidate_summary: str = Field(min_length=1)
+    score: int = Field(ge=MIN_SCORE, le=MAX_SCORE)
+    labeller_id: str = Field(min_length=1)
+    labelled_at: str = Field(min_length=1)
+    run_id: str | None = None
+    # Which rubric the labeller read. The rubric defines the scale, so a score
+    # given under one rubric is not a measurement on another - without this,
+    # editing the rubric would silently turn old labels into disagreement.
+    rubric_hash: str | None = None
+    notes: str | None = None
+
+    @model_validator(mode="after")
+    def _check_fingerprint(self) -> Self:
+        if summary_fingerprint(self.candidate_summary) != self.summary_sha256:
+            raise ValueError(
+                "summary_sha256 does not match candidate_summary: the label would be "
+                "attributed to a summary that was never judged"
+            )
+        if self.notes is not None and not self.notes.strip():
+            raise ValueError("notes is empty or whitespace only")
+        return self
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.example_id, self.summary_sha256)
+
+    def to_json_line(self) -> str:
+        return json.dumps(self.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+
+
+def load_human_labels(path: Path) -> tuple[HumanLabel, ...]:
+    """Load the label file. A missing file means no labels yet, not an error."""
+    if not path.exists():
+        return ()
+    labels: list[HumanLabel] = []
+    for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise CalibrationError(f"{path}:{line_no}: invalid JSON: {exc}") from exc
+        try:
+            labels.append(HumanLabel.model_validate(record))
+        except ValidationError as exc:
+            raise CalibrationError(f"{path}:{line_no}: {exc}") from exc
+    return tuple(labels)
+
+
+def write_human_labels(path: Path, labels: Iterable[HumanLabel]) -> None:
+    """Rewrite the file, sorted by case id then fingerprint, for reviewable diffs."""
+    ordered = sorted(labels, key=lambda label: (parse_id(label.example_id), label.summary_sha256))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{label.to_json_line()}\n" for label in ordered), encoding="utf-8")
+
+
+def append_human_label(path: Path, label: HumanLabel) -> None:
+    """Add one label, refusing to double-count the same summary.
+
+    A second label for the same (case, summary) would weight that item twice in
+    the kappa, which quietly inflates agreement on whichever cases the labeller
+    happened to revisit.
+    """
+    existing = load_human_labels(path)
+    if any(other.key == label.key for other in existing):
+        raise CalibrationError(
+            f"{path}: {label.example_id} already has a label for this exact summary"
+        )
+    write_human_labels(path, [*existing, label])
+
+
+# --- what the judge said ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class JudgedSummary:
+    """One judged summary from a recorded run, as the labeller will see it."""
+
+    run_id: str
+    example_id: str
+    sample_index: int
+    candidate_summary: str
+    summary_sha256: str
+    judge_score: float
+    judge_reason: str | None
+
+
+def collect_judged_summaries(store: Store, run_id: str) -> tuple[JudgedSummary, ...]:
+    """Every judged summary in one run, read back out of the per-example rows.
+
+    The candidate text comes from the `raw_output` recorded on the row rather
+    than from a re-run, which is what makes this work offline and keeps the
+    labelling target identical to what the judge actually scored.
+    """
+    judged: list[JudgedSummary] = []
+    for row in store.fetch_results(run_id, "summary_quality"):
+        try:
+            payload = json.loads(row.raw_output)
+            summary = str(payload["summary"])
+        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise CalibrationError(
+                f"{run_id}/{row.example_id}: recorded output is not a classification "
+                f"payload with a summary: {exc}"
+            ) from exc
+        judged.append(
+            JudgedSummary(
+                run_id=run_id,
+                example_id=row.example_id,
+                sample_index=row.sample_index,
+                candidate_summary=summary,
+                summary_sha256=summary_fingerprint(summary),
+                judge_score=row.score,
+                judge_reason=row.reason,
+            )
+        )
+    return tuple(judged)
+
+
+def pending_for_labelling(
+    judged: Sequence[JudgedSummary], labels: Sequence[HumanLabel]
+) -> tuple[JudgedSummary, ...]:
+    """Judged summaries with no human label yet, in case order."""
+    done = {label.key for label in labels}
+    return tuple(
+        item
+        for item in sorted(
+            judged, key=lambda entry: (parse_id(entry.example_id), entry.sample_index)
+        )
+        if (item.example_id, item.summary_sha256) not in done
+    )
+
+
+# --- section: the judge -----------------------------------------------------
+
+
+def _kappa_payload(result: KappaResult) -> dict[str, Any]:
+    return {
+        "n": result.n,
+        "kappa": result.kappa,
+        "weighting": result.weighting,
+        "interpretation": result.interpretation,
+        "interpretation_scale": "Landis & Koch (1977) convention, not a decision threshold",
+        "raw_agreement": result.raw_agreement,
+        "within_one_point": result.within_one,
+        "categories": list(result.categories),
+        "confusion": [list(row) for row in result.confusion],
+        "observed_disagreement": result.observed_disagreement,
+        "expected_disagreement": result.expected_disagreement,
+        "undefined_reason": result.undefined_reason,
+    }
+
+
+def judge_section(
+    judged: Sequence[JudgedSummary],
+    labels: Sequence[HumanLabel],
+    *,
+    run_id: str,
+    judge_snapshot: str | None,
+    rubric_hash: str | None = None,
+) -> dict[str, Any]:
+    """Agreement between the judge and the human labeller, on matched summaries.
+
+    Matched is the operative word. Only labels whose fingerprint appears in
+    this run contribute; a label written against a summary this run did not
+    produce is counted as stale and reported, because including it would
+    compare the judge's opinion of one text with a human's opinion of another.
+    """
+    by_key = {(item.example_id, item.summary_sha256): item for item in judged}
+    matched: list[tuple[int, int]] = []
+    stale: list[str] = []
+    other_rubric: list[str] = []
+    for label in labels:
+        item = by_key.get(label.key)
+        if item is None:
+            stale.append(label.example_id)
+            continue
+        if (
+            rubric_hash is not None
+            and label.rubric_hash is not None
+            and label.rubric_hash != rubric_hash
+        ):
+            # The label is a real human opinion, but it was formed against
+            # different instructions. Counting it as agreement or disagreement
+            # with this rubric would measure the rubric change, not the judge.
+            other_rubric.append(label.example_id)
+            continue
+        matched.append((label.score, round(item.judge_score)))
+
+    base: dict[str, Any] = {
+        "measured_at": utc_now_iso(),
+        "run_id": run_id,
+        "judge_snapshot": judge_snapshot,
+        "rubric_hash": rubric_hash,
+        "judged_in_run": len(judged),
+        "human_labels": len(labels),
+        "matched": len(matched),
+        "stale_labels": sorted(stale),
+        "labels_under_a_different_rubric": sorted(other_rubric),
+    }
+
+    if not matched:
+        base.update(
+            {
+                "status": STATUS_UNMEASURED,
+                "reason": (
+                    "no human label matches a summary in this run under this rubric"
+                    if labels
+                    else "no human labels have been written yet"
+                ),
+                "next_step": (
+                    f"uv run regressor label --run {run_id} - scores {len(judged)} judged "
+                    f"summaries one at a time, without showing the judge's score"
+                ),
+            }
+        )
+        return base
+
+    human = [pair[0] for pair in matched]
+    judge = [pair[1] for pair in matched]
+    result = cohen_kappa(human, judge, SCORE_CATEGORIES, weighting="quadratic")
+
+    differences = [pair[1] - pair[0] for pair in matched]
+    base.update(
+        {
+            "status": STATUS_MEASURED,
+            "agreement": _kappa_payload(result),
+            "mean_judge_minus_human": sum(differences) / len(differences),
+            "judge_higher": sum(1 for value in differences if value > 0),
+            "judge_lower": sum(1 for value in differences if value < 0),
+            "exact": sum(1 for value in differences if value == 0),
+            "note": (
+                "a consistent sign in mean_judge_minus_human is a rubric problem - the judge "
+                "reads the scale differently from the labeller - while a symmetric scatter is "
+                "noise. The two have different fixes and the coefficient alone cannot tell "
+                "them apart, which is why the confusion matrix is recorded."
+            ),
+        }
+    )
+    return base
+
+
+# --- section: the annotators ------------------------------------------------
+
+
+def annotator_section(
+    primary: Sequence[GoldenExample],
+    secondary: Sequence[GoldenExample],
+) -> dict[str, Any]:
+    """Inter-annotator agreement on the overlapping cases.
+
+    Unweighted, because the categories are nominal: routing a billing email to
+    `technical` is not "closer" than routing it to `general`, and a weighted
+    kappa would invent an ordering the enum does not have.
+
+    This number bounds everything else. A model cannot be shown to be more
+    accurate than the ground truth is reproducible, so a tier-1 score near the
+    annotator agreement ceiling is measuring the labels, not the model.
+    """
+    by_id = {example.id: example for example in primary}
+    pairs: list[tuple[str, str]] = []
+    orphans: list[str] = []
+    for example in secondary:
+        match = by_id.get(example.id)
+        if match is None:
+            orphans.append(example.id)
+            continue
+        pairs.append((match.expected_category, example.expected_category))
+
+    base: dict[str, Any] = {
+        "measured_at": utc_now_iso(),
+        "primary_cases": len(primary),
+        "secondary_cases": len(secondary),
+        "overlap": len(pairs),
+        "secondary_without_primary": sorted(orphans),
+    }
+
+    if not pairs:
+        base.update(
+            {
+                "status": STATUS_UNMEASURED,
+                "reason": (
+                    "the secondary annotation file is empty, so inter-annotator agreement "
+                    "has never been measured"
+                ),
+                "consequence": (
+                    "every tier-1 figure in this project rests on one annotator's judgement, "
+                    "and its reproducibility is unknown. The README lists this as an accepted "
+                    "limitation."
+                ),
+                "next_step": "uv run regressor dataset add --secondary",
+            }
+        )
+        return base
+
+    result = cohen_kappa(
+        [pair[0] for pair in pairs],
+        [pair[1] for pair in pairs],
+        CATEGORIES,
+        weighting="unweighted",
+    )
+    base.update({"status": STATUS_MEASURED, "agreement": _kappa_payload(result)})
+    return base
+
+
+# --- section: the noise floor -----------------------------------------------
+
+
+def _repeat_payload(summary: RepeatSummary, unit: str) -> dict[str, Any]:
+    return {
+        "unit": unit,
+        "repeats": summary.n,
+        "values": list(summary.values),
+        "mean": summary.mean,
+        "sd": summary.sd,
+        "p5": summary.p5,
+        "p95": summary.p95,
+        "min": summary.minimum,
+        "max": summary.maximum,
+        "span": summary.span,
+    }
+
+
+def noise_floor_section(
+    *,
+    run_ids: Sequence[str],
+    per_grader: dict[str, list[float]],
+    units: dict[str, str],
+    cases: int,
+    judged_cases: int,
+    cached: bool,
+) -> dict[str, Any]:
+    """Spread of each aggregate across repeated runs of an unchanged config.
+
+    `cached` is recorded because it decides whether the number means anything.
+    Replayed responses are identical by construction, so a cached repeat
+    measures nothing and would report a noise floor of exactly zero - the most
+    dangerous possible answer, since it licenses arbitrarily small thresholds.
+    """
+    summaries = {name: summarise_repeats(values) for name, values in per_grader.items()}
+    payload: dict[str, Any] = {
+        "measured_at": utc_now_iso(),
+        "status": STATUS_MEASURED if run_ids else STATUS_UNMEASURED,
+        "repeats": len(run_ids),
+        "run_ids": list(run_ids),
+        "cases": cases,
+        "judged_cases": judged_cases,
+        "cache_bypassed": not cached,
+        "graders": {
+            name: _repeat_payload(summary, units.get(name, "ratio"))
+            for name, summary in summaries.items()
+        },
+    }
+    if cached:
+        payload["warning"] = (
+            "these repeats were served from cache, so they are identical by construction "
+            "and the measured floor is meaningless. Re-run with the cache bypassed."
+        )
+    if len(run_ids) < REPEATS_FOR_A_CREDIBLE_SD:
+        payload["caveat"] = (
+            f"{len(run_ids)} repeat(s) is too few to estimate a standard deviation with "
+            f"confidence; the 5th-95th band is effectively the observed range"
+        )
+    return payload
+
+
+@dataclass(frozen=True)
+class NoiseFloorMeasurement:
+    """What repeated runs of an unchanged config produced."""
+
+    run_ids: tuple[str, ...]
+    per_grader: dict[str, list[float]]
+    units: dict[str, str]
+    cases: int
+    judged_cases: int
+    last_tier2_scores: tuple[float, ...]
+    spent_usd: float
+    aborted: tuple[str, ...]
+
+
+def _aggregate_for_noise(store: Store, run_id: str) -> tuple[dict[str, float], tuple[float, ...]]:
+    """One run's gated aggregates, each in the unit its grader declared.
+
+    Tier 1 contributes a pass rate. Tier 2 contributes the mean judged score,
+    not a pass rate, because `summary_quality` deliberately hard-codes no
+    threshold - inventing one here to produce a comparable-looking percentage
+    would be exactly the by-feel cutoff CLAUDE.md forbids.
+    """
+    aggregates: dict[str, float] = {}
+    for grader in store.grader_names(run_id):
+        entry = REGISTRY.get(grader)
+        if entry is None or not entry.gated:
+            continue
+        summary = store.aggregate_grader(run_id, grader)
+        if summary.n == 0:
+            continue
+        aggregates[grader] = summary.pass_rate if entry.tier == 1 else summary.mean_score
+    scores = tuple(row.score for row in store.fetch_results(run_id, "summary_quality"))
+    return aggregates, scores
+
+
+def noise_grader_units() -> dict[str, str]:
+    return {
+        name: ("ratio" if entry.tier == 1 else entry.unit)
+        for name, entry in REGISTRY.items()
+        if entry.gated
+    }
+
+
+async def measure_noise_floor(
+    examples: Sequence[GoldenExample],
+    config: PromptConfig,
+    *,
+    store: Store,
+    settings: RunnerConfig,
+    repeats: int = 10,
+    client: AsyncOpenAI | None = None,
+    judge_client: AsyncOpenAI | None = None,
+    on_repeat: Callable[[int, int, str], None] | None = None,
+) -> NoiseFloorMeasurement:
+    """Run the same config `repeats` times and collect each run's aggregates.
+
+    The cache is forced off. A replayed response is identical by construction,
+    so a cached repeat would measure nothing and report a noise floor of
+    exactly zero - which would then license a threshold of any size at all.
+    This is the one command in the project that is *supposed* to spend money on
+    work it has already done.
+
+    Repeats are sequential rather than concurrent. Running ten copies at once
+    would multiply the load the `--concurrency` bound exists to cap, and the
+    rate limiting that followed would land in the latency figures.
+    """
+    if repeats < MIN_REPEATS:
+        raise CalibrationError(
+            f"a noise floor needs at least {MIN_REPEATS} repeats to have a spread, got {repeats}"
+        )
+
+    # Two overrides, both load-bearing. The cache is forced off because a
+    # replayed response is identical by construction. The kind is forced to
+    # `calibration` because these runs are deliberate duplicates: the most
+    # recent of them is as likely as not to be the unluckiest run in the log,
+    # and a later comparison that adopted it as a baseline would measure the
+    # instrument's worst moment rather than the prompt.
+    uncached = dataclass_replace(settings, use_cache=False, kind=KIND_CALIBRATION)
+    run_ids: list[str] = []
+    aborted: list[str] = []
+    per_grader: dict[str, list[float]] = {}
+    last_scores: tuple[float, ...] = ()
+    spent = 0.0
+
+    for index in range(1, repeats + 1):
+        summary = await run_eval(
+            examples,
+            config,
+            store=store,
+            settings=uncached,
+            client=client,
+            judge_client=judge_client,
+        )
+        spent += summary.spent_usd
+        if summary.status != STATUS_COMPLETE:
+            # A partial repeat scored a different subset, so pooling it with the
+            # others would report spread that is really a change of sample.
+            aborted.append(summary.run_id)
+            if on_repeat is not None:
+                on_repeat(index, repeats, summary.run_id)
+            break
+
+        run_ids.append(summary.run_id)
+        aggregates, scores = _aggregate_for_noise(store, summary.run_id)
+        for grader, value in aggregates.items():
+            per_grader.setdefault(grader, []).append(value)
+        if scores:
+            last_scores = scores
+        if on_repeat is not None:
+            on_repeat(index, repeats, summary.run_id)
+
+    return NoiseFloorMeasurement(
+        run_ids=tuple(run_ids),
+        per_grader=per_grader,
+        units=noise_grader_units(),
+        cases=len(examples),
+        judged_cases=sum(1 for example in examples if example.reference_summary is not None),
+        last_tier2_scores=last_scores,
+        spent_usd=spent,
+        aborted=tuple(aborted),
+    )
+
+
+# --- section: the minimum detectable effect ---------------------------------
+
+
+def _mcnemar_payload(mde: McNemarMde) -> dict[str, Any]:
+    return {
+        "test": "exact McNemar on discordant pairs",
+        "n": mde.n,
+        "alpha": mde.alpha,
+        "power": mde.power,
+        "discordant_rate": mde.discordant_rate,
+        "discordant_rate_source": mde.discordant_rate_source,
+        "discordant_rate_caveat": (
+            "an assumed rate describes what this dataset could detect against an "
+            "unrelated system. Two revisions of one prompt fail on mostly the same "
+            "cases, which caps the real effect lower - measure the rate from two runs "
+            "and pass it with --discordant-rate"
+            if mde.discordant_rate_source != "supplied"
+            else None
+        ),
+        "mde_pass_rate_points": mde.effect_pass_rate_points,
+        "mde_cases": mde.effect_cases,
+        "min_flips_for_significance": mde.min_flips_for_significance,
+        "note": mde.note,
+    }
+
+
+def _bootstrap_payload(mde: BootstrapMde) -> dict[str, Any]:
+    return {
+        "test": "paired bootstrap on the mean judged score",
+        "n": mde.n,
+        "alpha": mde.alpha,
+        "power": mde.power,
+        "case_sd": mde.case_sd,
+        "case_se": mde.case_se,
+        "judge_run_sd": mde.judge_run_sd,
+        "paired_se": mde.paired_se,
+        "mde_rubric_points": mde.effect_points,
+        "assumptions": mde.correlation_assumption,
+        "note": mde.note,
+    }
+
+
+def _absent_bootstrap_payload(reason: str) -> dict[str, Any]:
+    """A tier-2 MDE that cannot be computed, in the same shape as one that can.
+
+    Same keys with None values rather than an omitted section: a reader - or a
+    later gate - should find `mde_rubric_points` and see that it is absent,
+    not have to discover that the field it was looking for is missing.
+    """
+    return {
+        "test": "paired bootstrap on the mean judged score",
+        "n": 0,
+        "alpha": None,
+        "power": None,
+        "case_sd": None,
+        "case_se": None,
+        "judge_run_sd": None,
+        "paired_se": None,
+        "mde_rubric_points": None,
+        "assumptions": "not applicable",
+        "note": reason,
+    }
+
+
+def mde_section(
+    *,
+    tier1_n: int,
+    tier1_pass_rate: float,
+    tier2_n: int,
+    tier2_scores: Sequence[float] | None,
+    judge_run_sd: float | None,
+    discordant_rate: float | None = None,
+    alpha: float = ALPHA,
+    power: float = POWER,
+    source_run_id: str | None = None,
+) -> dict[str, Any]:
+    """The smallest change each tier could actually detect.
+
+    Reported per tier and never combined. The two tiers are measured by
+    different tests on different scales - a pass-rate change in percentage
+    points against a rubric-score change in points out of five - and a single
+    "sensitivity" figure over both would be meaningless even before it hid
+    which tier had gone blind.
+    """
+    tier1 = mde_mcnemar(
+        tier1_n,
+        pass_rate=tier1_pass_rate,
+        discordant_rate=discordant_rate,
+        alpha=alpha,
+        power=power,
+    )
+    tier2_payload = (
+        _bootstrap_payload(
+            mde_paired_bootstrap(
+                tier2_n,
+                case_scores=tier2_scores,
+                judge_run_sd=judge_run_sd,
+                alpha=alpha,
+                power=power,
+            )
+        )
+        if tier2_n > 0
+        else _absent_bootstrap_payload(
+            "this run scored no judged cases, so tier 2 has no sensitivity to report. "
+            "A run with --no-judge, or a dataset slice with no reference summaries, "
+            "lands here."
+        )
+    )
+    return {
+        "measured_at": utc_now_iso(),
+        "status": STATUS_MEASURED,
+        "source_run_id": source_run_id,
+        "alpha": alpha,
+        "power": power,
+        "tier1_category": {**_mcnemar_payload(tier1), "observed_pass_rate": tier1_pass_rate},
+        "tier2_summary": tier2_payload,
+        "note": (
+            "the two tiers are reported separately and in their own units. A threshold set "
+            "inside a tier's MDE cannot distinguish a real regression from the instrument."
+        ),
+    }
+
+
+# --- the report file --------------------------------------------------------
+
+
+def load_report(path: Path) -> dict[str, Any]:
+    """Read the existing report, or start a fresh one."""
+    if not path.exists():
+        return {"schema_version": REPORT_SCHEMA_VERSION, "sections": {}}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise CalibrationError(f"{path}: invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise CalibrationError(f"{path}: expected a JSON object, got {type(payload).__name__}")
+    payload.setdefault("schema_version", REPORT_SCHEMA_VERSION)
+    payload.setdefault("sections", {})
+    return payload
+
+
+def write_section(path: Path, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Merge one section into the report, leaving the others alone.
+
+    Merging rather than overwriting is the point: the four measurements are
+    made at different times and at different costs - the noise floor needs real
+    calls, the judge needs a person - so a run of one command must not erase
+    the result of another.
+    """
+    if name not in SECTIONS:
+        raise CalibrationError(f"unknown calibration section {name!r}; expected one of {SECTIONS}")
+    report = load_report(path)
+    report["sections"][name] = payload
+    report["generated_at"] = utc_now_iso()
+    report["missing_sections"] = [
+        section for section in SECTIONS if section not in report["sections"]
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def load_dataset_pair(
+    primary_path: Path, secondary_path: Path
+) -> tuple[tuple[GoldenExample, ...], tuple[GoldenExample, ...]]:
+    return load_examples(primary_path), load_examples(secondary_path)

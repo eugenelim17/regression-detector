@@ -1,0 +1,535 @@
+"""Tests for the calibration layer: labels, sections, and the report file.
+
+The properties that matter here are about honesty rather than arithmetic - that
+an absent measurement is reported as absent, that a label cannot be attached to
+a summary it was not written for, and that measuring one thing does not erase
+the record of another.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from regressor.calibration import (
+    SECTION_ANNOTATORS,
+    SECTION_JUDGE,
+    SECTION_MDE,
+    SECTION_NOISE_FLOOR,
+    STATUS_MEASURED,
+    STATUS_UNMEASURED,
+    CalibrationError,
+    HumanLabel,
+    annotator_section,
+    append_human_label,
+    collect_judged_summaries,
+    judge_section,
+    load_human_labels,
+    load_report,
+    mde_section,
+    measure_noise_floor,
+    noise_floor_section,
+    pending_for_labelling,
+    summary_fingerprint,
+    utc_now_iso,
+    write_section,
+)
+from regressor.judge import JudgeConfig
+from regressor.runner import RunnerConfig, run_eval
+from regressor.store import KIND_CALIBRATION, Store, connect
+from tests.factories import golden, prompt_config
+from tests.stubs import StubProvider, classification, verdict
+
+SUMMARY = "Customer was charged twice for INV-4417 and asks for a refund."
+REFERENCE = "Customer reports a duplicate charge on INV-4417 and wants a refund."
+
+
+@pytest.fixture
+def store() -> Store:
+    return connect(Path(":memory:"))
+
+
+def label(
+    example_id: str = "gold_0001",
+    *,
+    summary: str = SUMMARY,
+    score: int = 4,
+    rubric_hash: str | None = None,
+    run_id: str | None = "run_1",
+) -> HumanLabel:
+    return HumanLabel(
+        example_id=example_id,
+        summary_sha256=summary_fingerprint(summary),
+        candidate_summary=summary,
+        score=score,
+        labeller_id="tester",
+        labelled_at=utc_now_iso(),
+        run_id=run_id,
+        rubric_hash=rubric_hash,
+    )
+
+
+# --- fingerprints and labels ------------------------------------------------
+
+
+def test_the_fingerprint_ignores_only_whitespace() -> None:
+    assert summary_fingerprint("a  b\n c") == summary_fingerprint("a b c")
+    assert summary_fingerprint("a b c") != summary_fingerprint("a b c.")
+
+
+def test_a_label_cannot_be_attached_to_a_summary_it_was_not_written_for() -> None:
+    """Otherwise a label would be counted as an opinion about different text."""
+    with pytest.raises(ValueError, match="never judged"):
+        HumanLabel(
+            example_id="gold_0001",
+            summary_sha256=summary_fingerprint("one summary"),
+            candidate_summary="a different summary",
+            score=4,
+            labeller_id="tester",
+            labelled_at=utc_now_iso(),
+        )
+
+
+@pytest.mark.parametrize("score", [0, 6, -1])
+def test_a_score_off_the_scale_is_refused(score: int) -> None:
+    with pytest.raises(ValueError, match="score"):
+        label(score=score)
+
+
+def test_a_blank_note_is_a_typo_not_an_absent_note() -> None:
+    with pytest.raises(ValueError, match="notes is empty"):
+        HumanLabel(
+            example_id="gold_0001",
+            summary_sha256=summary_fingerprint(SUMMARY),
+            candidate_summary=SUMMARY,
+            score=4,
+            labeller_id="tester",
+            labelled_at=utc_now_iso(),
+            notes="   ",
+        )
+
+
+def test_labels_round_trip_and_stay_sorted(tmp_path: Path) -> None:
+    path = tmp_path / "human_labels.jsonl"
+    append_human_label(path, label("gold_0009"))
+    append_human_label(path, label("gold_0002", summary="Another summary entirely."))
+
+    loaded = load_human_labels(path)
+
+    assert [item.example_id for item in loaded] == ["gold_0002", "gold_0009"]
+
+
+def test_a_missing_label_file_means_no_labels_yet(tmp_path: Path) -> None:
+    assert load_human_labels(tmp_path / "absent.jsonl") == ()
+
+
+def test_the_same_summary_cannot_be_labelled_twice(tmp_path: Path) -> None:
+    """A second label would weight that item twice and inflate the agreement."""
+    path = tmp_path / "human_labels.jsonl"
+    append_human_label(path, label())
+
+    with pytest.raises(CalibrationError, match="already has a label"):
+        append_human_label(path, label(score=5))
+
+
+def test_a_corrupt_label_file_is_an_error_not_a_silent_skip(tmp_path: Path) -> None:
+    path = tmp_path / "human_labels.jsonl"
+    path.write_text("{not json}\n", encoding="utf-8")
+    with pytest.raises(CalibrationError, match="invalid JSON"):
+        load_human_labels(path)
+
+
+# --- reading the judge's answers back ---------------------------------------
+
+
+async def judged_run(store: Store, *, summary: str = SUMMARY, score: int = 4) -> str:
+    provider = StubProvider(
+        feature=[classification(category="billing", summary=summary)],
+        judge=[verdict(score=score, reason="Keeps the invoice number.")],
+    )
+    result = await run_eval(
+        [golden("gold_0001", expected="billing", reference_summary=REFERENCE)],
+        prompt_config(),
+        store=store,
+        settings=RunnerConfig(judge=JudgeConfig()),
+        client=provider.client,
+    )
+    return result.run_id
+
+
+async def test_judged_summaries_are_read_back_out_of_the_rows(store: Store) -> None:
+    run_id = await judged_run(store)
+
+    judged = collect_judged_summaries(store, run_id)
+
+    assert len(judged) == 1
+    assert judged[0].candidate_summary == SUMMARY
+    assert judged[0].summary_sha256 == summary_fingerprint(SUMMARY)
+    assert judged[0].judge_score == 4.0
+
+
+async def test_pending_excludes_what_is_already_labelled(store: Store) -> None:
+    run_id = await judged_run(store)
+    judged = collect_judged_summaries(store, run_id)
+
+    assert len(pending_for_labelling(judged, [])) == 1
+    assert pending_for_labelling(judged, [label()]) == ()
+
+
+# --- the judge section ------------------------------------------------------
+
+
+def test_the_judge_section_is_unmeasured_with_no_labels() -> None:
+    payload = judge_section([], [], run_id="run_1", judge_snapshot="gpt-4o-2024-08-06")
+
+    assert payload["status"] == STATUS_UNMEASURED
+    assert payload["reason"] == "no human labels have been written yet"
+    assert "regressor label" in payload["next_step"]
+
+
+async def test_the_judge_section_measures_matched_summaries(store: Store) -> None:
+    run_id = await judged_run(store, score=4)
+    judged = collect_judged_summaries(store, run_id)
+
+    payload = judge_section(
+        judged, [label(score=4)], run_id=run_id, judge_snapshot="gpt-4o-2024-08-06"
+    )
+
+    assert payload["status"] == STATUS_MEASURED
+    assert payload["matched"] == 1
+    assert payload["exact"] == 1
+    assert payload["mean_judge_minus_human"] == 0.0
+    assert payload["agreement"]["raw_agreement"] == 1.0
+
+
+async def test_the_judge_section_records_the_direction_of_the_drift(store: Store) -> None:
+    """A consistent sign is a rubric problem; scatter is noise. Different fixes."""
+    run_id = await judged_run(store, score=5)
+    judged = collect_judged_summaries(store, run_id)
+
+    payload = judge_section(judged, [label(score=3)], run_id=run_id, judge_snapshot="j")
+
+    assert payload["mean_judge_minus_human"] == 2.0
+    assert payload["judge_higher"] == 1
+    assert payload["judge_lower"] == 0
+
+
+async def test_a_label_for_another_summary_is_stale_not_evidence(store: Store) -> None:
+    run_id = await judged_run(store, summary="The summary this run produced.")
+    judged = collect_judged_summaries(store, run_id)
+
+    payload = judge_section(
+        judged,
+        [label(summary="A summary from an older prompt.")],
+        run_id=run_id,
+        judge_snapshot="j",
+    )
+
+    assert payload["status"] == STATUS_UNMEASURED
+    assert payload["stale_labels"] == ["gold_0001"]
+    assert payload["matched"] == 0
+
+
+async def test_a_label_written_under_another_rubric_is_excluded(store: Store) -> None:
+    """The rubric defines the scale, so a score on the old one is not a measurement."""
+    run_id = await judged_run(store)
+    judged = collect_judged_summaries(store, run_id)
+
+    payload = judge_section(
+        judged,
+        [label(rubric_hash="a" * 64)],
+        run_id=run_id,
+        judge_snapshot="j",
+        rubric_hash="b" * 64,
+    )
+
+    assert payload["labels_under_a_different_rubric"] == ["gold_0001"]
+    assert payload["matched"] == 0
+
+
+async def test_a_label_under_the_same_rubric_counts(store: Store) -> None:
+    run_id = await judged_run(store)
+    judged = collect_judged_summaries(store, run_id)
+
+    payload = judge_section(
+        judged,
+        [label(rubric_hash="b" * 64)],
+        run_id=run_id,
+        judge_snapshot="j",
+        rubric_hash="b" * 64,
+    )
+
+    assert payload["matched"] == 1
+    assert payload["labels_under_a_different_rubric"] == []
+
+
+# --- the annotator section --------------------------------------------------
+
+
+def test_an_empty_secondary_file_is_unmeasured_and_says_what_that_costs() -> None:
+    payload = annotator_section([golden("gold_0001")], [])
+
+    assert payload["status"] == STATUS_UNMEASURED
+    assert "never been measured" in payload["reason"]
+    assert "one annotator" in payload["consequence"]
+    assert payload["next_step"] == "uv run regressor dataset add --secondary"
+
+
+def test_annotator_agreement_is_measured_on_the_overlap() -> None:
+    primary = [
+        golden("gold_0001", expected="billing"),
+        golden("gold_0002", expected="technical"),
+        golden("gold_0003", expected="account"),
+    ]
+    secondary = [
+        golden("gold_0001", expected="billing"),
+        golden("gold_0002", expected="technical"),
+        golden("gold_0003", expected="general"),
+    ]
+
+    payload = annotator_section(primary, secondary)
+
+    assert payload["status"] == STATUS_MEASURED
+    assert payload["overlap"] == 3
+    assert payload["agreement"]["raw_agreement"] == pytest.approx(2 / 3)
+    assert payload["agreement"]["weighting"] == "unweighted"
+
+
+def test_a_secondary_annotation_with_no_primary_case_is_reported() -> None:
+    payload = annotator_section([golden("gold_0001")], [golden("gold_0077")])
+
+    assert payload["secondary_without_primary"] == ["gold_0077"]
+    assert payload["status"] == STATUS_UNMEASURED
+
+
+# --- the noise floor section ------------------------------------------------
+
+
+def test_a_cached_noise_floor_is_marked_as_meaningless() -> None:
+    """Replayed responses are identical, so the floor would read as exactly zero."""
+    payload = noise_floor_section(
+        run_ids=["r1", "r2"],
+        per_grader={"category_match": [0.9, 0.9]},
+        units={"category_match": "ratio"},
+        cases=96,
+        judged_cases=41,
+        cached=True,
+    )
+
+    assert payload["cache_bypassed"] is False
+    assert "meaningless" in payload["warning"]
+
+
+def test_too_few_repeats_is_caveated() -> None:
+    payload = noise_floor_section(
+        run_ids=["r1", "r2"],
+        per_grader={"category_match": [0.90, 0.88]},
+        units={"category_match": "ratio"},
+        cases=96,
+        judged_cases=41,
+        cached=False,
+    )
+
+    assert payload["status"] == STATUS_MEASURED
+    assert "too few" in payload["caveat"]
+    assert payload["graders"]["category_match"]["span"] == pytest.approx(0.02)
+
+
+# --- measuring the noise floor ----------------------------------------------
+
+
+async def test_the_noise_floor_forces_real_calls_every_repeat(store: Store) -> None:
+    """The cache is off on purpose: a replayed repeat would measure nothing."""
+    examples = [
+        golden(f"gold_{index:04d}", body=f"Problem {index} with export.") for index in range(1, 4)
+    ]
+    provider = StubProvider(feature=[classification()])
+
+    measurement = await measure_noise_floor(
+        examples,
+        prompt_config(),
+        store=store,
+        settings=RunnerConfig(judge=None, use_cache=True),
+        repeats=4,
+        client=provider.client,
+    )
+
+    assert len(measurement.run_ids) == 4
+    assert provider.feature_calls == 12
+    assert len(measurement.per_grader["category_match"]) == 4
+
+
+async def test_the_noise_floor_needs_more_than_one_repeat(store: Store) -> None:
+    with pytest.raises(CalibrationError, match="at least 2 repeats"):
+        await measure_noise_floor(
+            [golden("gold_0001")],
+            prompt_config(),
+            store=store,
+            settings=RunnerConfig(judge=None),
+            repeats=1,
+            client=StubProvider(feature=[classification()]).client,
+        )
+
+
+async def test_an_aborted_repeat_is_excluded_from_the_floor(store: Store) -> None:
+    """A partial repeat scored a different subset, so its spread is not noise."""
+    examples = [
+        golden(f"gold_{index:04d}", body=f"Problem {index} with export.") for index in range(1, 6)
+    ]
+    provider = StubProvider(feature=[classification()])
+
+    measurement = await measure_noise_floor(
+        examples,
+        prompt_config(),
+        store=store,
+        settings=RunnerConfig(judge=None, concurrency=1, budget_usd=0.0002),
+        repeats=5,
+        client=provider.client,
+    )
+
+    assert measurement.aborted
+    assert len(measurement.run_ids) < 5
+
+
+async def test_the_floor_collects_both_tiers_in_their_own_units(store: Store) -> None:
+    examples = [golden("gold_0001", reference_summary=REFERENCE)]
+    provider = StubProvider(feature=[classification()], judge=[verdict(score=5)])
+
+    measurement = await measure_noise_floor(
+        examples,
+        prompt_config(),
+        store=store,
+        settings=RunnerConfig(judge=JudgeConfig()),
+        repeats=2,
+        client=provider.client,
+    )
+
+    assert measurement.per_grader["category_match"] == [1.0, 1.0]
+    assert measurement.per_grader["summary_quality"] == [5.0, 5.0]
+    assert measurement.units["summary_quality"] == "points_1_5"
+    assert measurement.units["category_match"] == "ratio"
+
+
+# --- the MDE section --------------------------------------------------------
+
+
+def test_the_mde_section_reports_the_tiers_separately() -> None:
+    payload = mde_section(
+        tier1_n=96,
+        tier1_pass_rate=0.875,
+        tier2_n=41,
+        tier2_scores=[5.0] * 30 + [4.0] * 11,
+        judge_run_sd=0.02,
+    )
+
+    assert payload["tier1_category"]["mde_pass_rate_points"] is not None
+    assert payload["tier2_summary"]["mde_rubric_points"] is not None
+    assert payload["tier1_category"]["min_flips_for_significance"] == 6
+    # Different tests, different scales, never combined into one figure.
+    assert "McNemar" in payload["tier1_category"]["test"]
+    assert "bootstrap" in payload["tier2_summary"]["test"]
+    assert "separately" in payload["note"]
+
+
+def test_an_assumed_discordant_rate_carries_its_caveat() -> None:
+    assumed = mde_section(
+        tier1_n=96, tier1_pass_rate=0.875, tier2_n=0, tier2_scores=None, judge_run_sd=None
+    )
+    supplied = mde_section(
+        tier1_n=96,
+        tier1_pass_rate=0.875,
+        tier2_n=0,
+        tier2_scores=None,
+        judge_run_sd=None,
+        discordant_rate=0.1,
+    )
+
+    assert assumed["tier1_category"]["discordant_rate_caveat"] is not None
+    assert supplied["tier1_category"]["discordant_rate_caveat"] is None
+
+
+def test_a_tier_one_only_run_reports_no_tier_two_sensitivity() -> None:
+    """A --no-judge run has nothing to say about tier 2, and says that."""
+    payload = mde_section(
+        tier1_n=96, tier1_pass_rate=0.875, tier2_n=0, tier2_scores=None, judge_run_sd=None
+    )
+
+    tier2 = payload["tier2_summary"]
+    assert tier2["mde_rubric_points"] is None
+    assert tier2["n"] == 0
+    assert "no judged cases" in tier2["note"]
+    # Still the same shape, so a reader finds the field and sees it is absent.
+    assert set(tier2) >= {"test", "n", "paired_se", "mde_rubric_points", "assumptions"}
+
+
+def test_the_tier_two_mde_says_when_judge_noise_is_not_counted() -> None:
+    payload = mde_section(
+        tier1_n=96,
+        tier1_pass_rate=0.875,
+        tier2_n=41,
+        tier2_scores=[5.0, 4.0, 5.0],
+        judge_run_sd=None,
+    )
+
+    assert payload["tier2_summary"]["judge_run_sd"] is None
+    assert "no measured noise floor" in payload["tier2_summary"]["assumptions"]
+
+
+# --- the report file --------------------------------------------------------
+
+
+def test_sections_merge_rather_than_overwrite(tmp_path: Path) -> None:
+    """The four measurements cost different things; one must not erase another."""
+    path = tmp_path / "calibration.json"
+    write_section(path, SECTION_ANNOTATORS, {"status": STATUS_UNMEASURED})
+    report = write_section(path, SECTION_JUDGE, {"status": STATUS_MEASURED})
+
+    assert set(report["sections"]) == {SECTION_JUDGE, SECTION_ANNOTATORS}
+    assert sorted(report["missing_sections"]) == sorted([SECTION_NOISE_FLOOR, SECTION_MDE])
+    assert load_report(path)["sections"][SECTION_ANNOTATORS]["status"] == STATUS_UNMEASURED
+
+
+def test_the_report_records_what_is_still_missing(tmp_path: Path) -> None:
+    path = tmp_path / "calibration.json"
+    report = write_section(path, SECTION_MDE, {"status": STATUS_MEASURED})
+    assert SECTION_NOISE_FLOOR in report["missing_sections"]
+
+
+def test_an_unknown_section_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(CalibrationError, match="unknown calibration section"):
+        write_section(tmp_path / "calibration.json", "vibes", {})
+
+
+def test_a_corrupt_report_is_an_error_not_a_fresh_start(tmp_path: Path) -> None:
+    """Starting over would silently discard measurements that cost money."""
+    path = tmp_path / "calibration.json"
+    path.write_text("{oops}", encoding="utf-8")
+    with pytest.raises(CalibrationError, match="invalid JSON"):
+        load_report(path)
+
+
+def test_a_missing_report_starts_empty(tmp_path: Path) -> None:
+    report = load_report(tmp_path / "absent.json")
+    assert report["sections"] == {}
+
+
+async def test_noise_floor_repeats_are_marked_as_calibration(store: Store) -> None:
+    """So a later comparison cannot adopt one as a known-good baseline."""
+    examples = [golden("gold_0001"), golden("gold_0002", body="A different problem.")]
+    provider = StubProvider(feature=[classification()])
+
+    measurement = await measure_noise_floor(
+        examples,
+        prompt_config(),
+        store=store,
+        settings=RunnerConfig(judge=None),
+        repeats=2,
+        client=provider.client,
+    )
+
+    for run_id in measurement.run_ids:
+        record = store.fetch_run(run_id)
+        assert record is not None
+        assert record.kind == KIND_CALIBRATION
+
+    config = prompt_config()
+    assert store.latest_complete_run(config.content_hash, config.model_snapshot) is None

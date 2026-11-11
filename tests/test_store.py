@@ -8,6 +8,7 @@ computed one until the underlying data disagrees with it.
 """
 
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from shutil import which
 
@@ -15,6 +16,8 @@ import pytest
 
 from regressor.contracts import ClassificationOutput, ClassificationResult
 from regressor.store import (
+    KIND_CALIBRATION,
+    KIND_EVAL,
     ResultRow,
     RunRecord,
     Store,
@@ -355,3 +358,95 @@ def test_connect_creates_the_parent_directory(tmp_path: Path) -> None:
     store = connect(target)
     store.close()
     assert target.exists()
+
+
+# --- baseline selection -----------------------------------------------------
+#
+# `latest_complete_run` is what a comparison will use to find a known-good run.
+# Every test here is about a run that must NOT be chosen, because each one would
+# produce a delta that looks like a prompt change and is not.
+
+
+def test_a_calibration_repeat_is_never_chosen_as_a_baseline(store: Store) -> None:
+    """Noise-floor repeats are deliberate duplicates of an existing run.
+
+    The most recent one is as likely as not to be the unluckiest run in the
+    log, so adopting it would compare the next prompt against the instrument's
+    worst moment.
+    """
+    store.start_run(make_run("run_eval"))
+    store.finish_run("run_eval", "complete")
+    store.start_run(replace(make_run("run_noise"), kind=KIND_CALIBRATION))
+    store.finish_run("run_noise", "complete")
+
+    latest = store.latest_complete_run("a" * 64, MODEL)
+
+    assert latest is not None
+    assert latest.run_id == "run_eval"
+
+
+def test_a_run_over_a_different_case_set_is_not_a_baseline(store: Store) -> None:
+    """A --limit 5 smoke run is complete and is an eval, and measured 5 cases."""
+    store.start_run(make_run("run_full"))
+    store.finish_run("run_full", "complete")
+    store.start_run(replace(make_run("run_smoke"), dataset_hash="d" * 64))
+    store.finish_run("run_smoke", "complete")
+
+    latest = store.latest_complete_run("a" * 64, MODEL, dataset_hash="b" * 64)
+
+    assert latest is not None
+    assert latest.run_id == "run_full"
+
+
+def test_omitting_the_dataset_hash_accepts_any_case_set(store: Store) -> None:
+    """Comparing across case sets is possible, but only by asking for it."""
+    store.start_run(replace(make_run("run_smoke"), dataset_hash="d" * 64))
+    store.finish_run("run_smoke", "complete")
+
+    assert store.latest_complete_run("a" * 64, MODEL) is not None
+    assert store.latest_complete_run("a" * 64, MODEL, dataset_hash="b" * 64) is None
+
+
+def test_a_calibration_run_can_be_asked_for_explicitly(store: Store) -> None:
+    store.start_run(replace(make_run("run_noise"), kind=KIND_CALIBRATION))
+    store.finish_run("run_noise", "complete")
+
+    found = store.latest_complete_run("a" * 64, MODEL, kind=KIND_CALIBRATION)
+
+    assert found is not None
+    assert found.run_id == "run_noise"
+
+
+def test_runs_default_to_being_evals(store: Store) -> None:
+    store.start_run(make_run())
+    fetched = store.fetch_run("run_1")
+    assert fetched is not None
+    assert fetched.kind == KIND_EVAL
+
+
+def test_a_legacy_run_with_no_recorded_kind_is_not_a_baseline(store: Store) -> None:
+    """Unknown intent is a third state, not an assumed `eval`.
+
+    Some rows predating this column were produced by the noise-floor command,
+    so assuming `eval` would readmit the duplicate the column exists to keep
+    out. The read path and the query must agree about that, which is the bug
+    this pins: filtering on `kind` in SQL while defaulting NULL to `eval` on
+    read made a run that could be fetched but never selected.
+    """
+    store.start_run(make_run("run_legacy"))
+    store.finish_run("run_legacy", "complete")
+    store.connection.execute("UPDATE runs SET kind = NULL WHERE run_id = 'run_legacy'")
+    store.connection.commit()
+
+    fetched = store.fetch_run("run_legacy")
+    assert fetched is not None
+    assert fetched.kind is None
+    assert store.latest_complete_run("a" * 64, MODEL) is None
+
+
+def test_the_rubric_that_produced_a_judged_score_is_recorded(store: Store) -> None:
+    """A rubric edit is a tier-2 baseline reset, so the score must name its rubric."""
+    store.start_run(replace(make_run(), rubric_hash="f" * 64))
+    fetched = store.fetch_run("run_1")
+    assert fetched is not None
+    assert fetched.rubric_hash == "f" * 64

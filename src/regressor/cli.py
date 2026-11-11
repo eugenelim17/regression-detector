@@ -24,6 +24,7 @@ a judged regression invisible.
 import argparse
 import asyncio
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -35,6 +36,37 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 from regressor import __version__
+from regressor.calibration import (
+    REPORT_RELPATH,
+    SCORE_CATEGORIES,
+    SECTION_ANNOTATORS,
+    SECTION_JUDGE,
+    SECTION_MDE,
+    SECTION_NOISE_FLOOR,
+    SECTIONS,
+    STATUS_MEASURED,
+    STATUS_UNMEASURED,
+    CalibrationError,
+    HumanLabel,
+    JudgedSummary,
+    annotator_section,
+    append_human_label,
+    collect_judged_summaries,
+    default_report_path,
+    human_labels_path,
+    judge_section,
+    load_dataset_pair,
+    load_human_labels,
+    load_report,
+    mde_section,
+    measure_noise_floor,
+    noise_floor_section,
+    pending_for_labelling,
+    write_section,
+)
+from regressor.calibration import (
+    utc_now_iso as calibration_now,
+)
 from regressor.contracts import CATEGORIES, Category, PromptConfig
 from regressor.dataset import (
     DIFFICULTIES,
@@ -59,15 +91,18 @@ from regressor.pricing import PricingError
 from regressor.prompts import PromptError, load_prompt_by_id
 from regressor.runner import (
     DEFAULT_CONCURRENCY,
+    STATUS_COMPLETE,
     RunnerConfig,
     RunnerError,
     RunSummary,
     estimate_run_cost_usd,
     run_eval,
 )
+from regressor.stats import ALPHA, POWER
 from regressor.store import (
     DEFAULT_DB_RELPATH,
     GraderAggregate,
+    RunRecord,
     Store,
     default_db_path,
     open_store,
@@ -716,23 +751,627 @@ def _execute(
     return 0
 
 
+# --- calibrate --------------------------------------------------------------
+#
+# These commands measure the instruments rather than the feature. Nothing here
+# reports a quality number; it reports how much a quality number can be
+# trusted, which is what makes a later threshold defensible instead of chosen.
+
+
+def _resolve_run(
+    store: Store, run_id: str | None, *, judged: bool, prefer_judged: bool = False
+) -> RunRecord:
+    """The run to calibrate against: the one named, or the latest usable one.
+
+    Only completed runs qualify. An aborted run graded a subset of the cases,
+    so its aggregates describe a different evaluation and calibrating against
+    them would attribute the sample change to the instrument.
+
+    `prefer_judged` takes a judged run when one exists and falls back to any
+    completed run otherwise. The MDE wants that: a noise-floor repeat run with
+    `--no-judge` is often the most recent run on disk, and defaulting to it
+    would report "tier 2 has no sensitivity" when a judged baseline is sitting
+    right behind it.
+    """
+    if run_id is not None:
+        record = store.fetch_run(run_id)
+        if record is None:
+            raise CalibrationError(f"no run recorded with id {run_id!r}")
+        if record.status != STATUS_COMPLETE:
+            raise CalibrationError(
+                f"run {run_id} is {record.status}, not complete: a partial run graded a "
+                f"different subset of cases and is not a calibration baseline"
+            )
+        return record
+
+    completed = [
+        record for record in store.list_runs(limit=100) if record.status == STATUS_COMPLETE
+    ]
+    for record in completed:
+        if (judged or prefer_judged) and record.judge_snapshot is None:
+            continue
+        return record
+    if prefer_judged and completed:
+        return completed[0]
+    raise CalibrationError(
+        "no completed judged run is recorded yet - run `regressor run --prompt <id>` first"
+        if judged
+        else "no completed run is recorded yet - run `regressor run --prompt <id>` first"
+    )
+
+
+def _report_path(args: argparse.Namespace) -> Path:
+    return args.report if args.report is not None else default_report_path()
+
+
+def _print_sections(report: dict[str, Any], highlight: str) -> None:
+    table = Table(title="reports/calibration.json", title_justify="left", header_style="bold")
+    table.add_column("section")
+    table.add_column("status")
+    table.add_column("measured")
+    for name in SECTIONS:
+        payload = report["sections"].get(name)
+        status = payload.get("status", "?") if payload else "[dim]absent[/dim]"
+        measured = payload.get("measured_at", "-") if payload else "-"
+        style = "bold" if name == highlight else ""
+        table.add_row(name, str(status), str(measured), style=style)
+    console.print(table)
+
+
+def _print_kappa(
+    payload: dict[str, Any],
+    *,
+    title: str,
+    labels: Sequence[str],
+    rows: str,
+    columns: str,
+) -> None:
+    kappa = payload.get("kappa")
+    console.print(f"[bold]{title}[/bold]")
+    if kappa is None:
+        console.print(f"  kappa: [yellow]undefined[/yellow] - {payload.get('undefined_reason')}")
+    else:
+        console.print(
+            f"  kappa ({payload['weighting']}): [bold]{kappa:.3f}[/bold] "
+            f"- {payload['interpretation']} [dim]({payload['interpretation_scale']})[/dim]"
+        )
+    console.print(
+        f"  raw agreement: {payload['raw_agreement'] * 100:.1f}% of {payload['n']} item(s)"
+    )
+    if payload.get("within_one_point") is not None:
+        console.print(f"  within one point: {payload['within_one_point'] * 100:.1f}%")
+
+    matrix = Table(
+        title=f"confusion: {rows} down, {columns} across",
+        title_justify="left",
+        header_style="bold",
+        show_lines=False,
+    )
+    matrix.add_column("")
+    for label in labels:
+        matrix.add_column(str(label), justify="right")
+    for row_label, row in zip(labels, payload["confusion"], strict=True):
+        cells = ["[dim]0[/dim]" if value == 0 else str(value) for value in row]
+        matrix.add_row(f"[bold]{row_label}[/bold]", *cells)
+    console.print(matrix)
+
+
+def _calibrate_judge(args: argparse.Namespace) -> int:
+    with open_store(args.db) as store:
+        record = _resolve_run(store, args.run, judged=True)
+        judged = collect_judged_summaries(store, record.run_id)
+        labels = load_human_labels(human_labels_path(args.calibration_dir))
+        payload = judge_section(
+            judged,
+            labels,
+            run_id=record.run_id,
+            judge_snapshot=record.judge_snapshot,
+            rubric_hash=record.rubric_hash,
+        )
+
+    console.rule("[bold]judge calibration[/bold]")
+    if payload["status"] == STATUS_UNMEASURED:
+        console.print(f"[yellow]Unmeasured: {payload['reason']}.[/yellow]")
+        console.print(
+            f"[dim]{payload['judged_in_run']} judged summary(ies) in {record.run_id} are "
+            f"waiting for a label.[/dim]"
+        )
+        console.print(f"\n{payload['next_step']}")
+    else:
+        _print_kappa(
+            payload["agreement"],
+            title=f"judge vs human, {payload['matched']} matched summary(ies)",
+            labels=[str(score) for score in SCORE_CATEGORIES],
+            rows="human label",
+            columns="judge score",
+        )
+        drift = payload["mean_judge_minus_human"]
+        counts = (
+            f"({payload['judge_higher']} higher, {payload['exact']} exact, "
+            f"{payload['judge_lower']} lower)"
+        )
+        if drift == 0:
+            console.print(f"  the judge and the labeller agree on average {counts}")
+        else:
+            direction = "above" if drift > 0 else "below"
+            console.print(
+                f"  the judge scores [bold]{abs(drift):.2f}[/bold] points {direction} the "
+                f"labeller on average {counts}"
+            )
+        console.print(f"[dim]{payload['note']}[/dim]")
+    for key, message in (
+        ("stale_labels", "label(s) are for summaries this run did not produce"),
+        ("labels_under_a_different_rubric", "label(s) were written under a different rubric"),
+    ):
+        if payload.get(key):
+            console.print(f"[yellow]{len(payload[key])} {message}; excluded.[/yellow]")
+
+    report = write_section(_report_path(args), SECTION_JUDGE, payload)
+    console.print()
+    _print_sections(report, SECTION_JUDGE)
+    return 0
+
+
+def _calibrate_annotators(args: argparse.Namespace) -> int:
+    primary, secondary = load_dataset_pair(
+        dataset_path(args.data_dir), secondary_path(args.data_dir)
+    )
+    payload = annotator_section(primary, secondary)
+
+    console.rule("[bold]annotator calibration[/bold]")
+    if payload["status"] == STATUS_UNMEASURED:
+        console.print(f"[yellow]Unmeasured: {payload['reason']}.[/yellow]")
+        console.print(f"[dim]{payload['consequence']}[/dim]")
+        console.print(f"\n{payload['next_step']}")
+    else:
+        _print_kappa(
+            payload["agreement"],
+            title=f"primary vs secondary annotator, {payload['overlap']} overlapping case(s)",
+            labels=list(CATEGORIES),
+            rows="primary annotator",
+            columns="secondary annotator",
+        )
+        console.print(
+            "[dim]This is the ceiling on tier 1: a model cannot be shown to be more "
+            "accurate than the ground truth is reproducible.[/dim]"
+        )
+
+    report = write_section(_report_path(args), SECTION_ANNOTATORS, payload)
+    console.print()
+    _print_sections(report, SECTION_ANNOTATORS)
+    return 0
+
+
+def _noise_plan_panel(
+    *,
+    runs: int,
+    cases: int,
+    total: float | None,
+    per_repeat_budget: float | None,
+    budget_usd: float | None,
+) -> Panel:
+    ceiling = (
+        f"\nPer-repeat ceiling: ${per_repeat_budget:.4f} (${budget_usd:.2f} total / {runs} repeats)"
+        if per_repeat_budget is not None and budget_usd is not None
+        else "\nNo ceiling set."
+    )
+    estimate = f"~${total:.4f}" if total is not None else "unknown - no price on file"
+    return Panel(
+        f"{runs} repeats of {cases} case(s), cache bypassed.\n"
+        f"Estimated total spend: {estimate}"
+        f"{ceiling}\n\n"
+        "The cache is off on purpose: replayed responses are identical, so a cached "
+        "repeat would report a noise floor of exactly zero and license a threshold of "
+        "any size.",
+        title="noise floor",
+        border_style="yellow",
+    )
+
+
+def _print_noise_table(payload: dict[str, Any], *, repeats: int, spent: float) -> None:
+    table = Table(title="spread of an unchanged config", title_justify="left", header_style="bold")
+    table.add_column("grader")
+    table.add_column("tier", justify="right")
+    table.add_column("mean", justify="right")
+    table.add_column("sd", justify="right")
+    table.add_column("p5-p95", justify="right")
+    table.add_column("span", justify="right")
+    for name, entry in payload["graders"].items():
+        unit = entry["unit"]
+        tier = REGISTRY[name].tier if name in REGISTRY else "-"
+        table.add_row(
+            name,
+            str(tier),
+            _format_score(unit, entry["mean"]),
+            _format_score(unit, entry["sd"]),
+            f"{_format_score(unit, entry['p5'])} - {_format_score(unit, entry['p95'])}",
+            _format_score(unit, entry["span"]),
+        )
+    console.print(table)
+    console.print(
+        f"[dim]{repeats} repeat(s), spent ${spent:.4f}. Any threshold inside a grader's "
+        f"span cannot distinguish a regression from the instrument.[/dim]"
+    )
+    if payload.get("caveat"):
+        console.print(f"[yellow]{payload['caveat']}.[/yellow]")
+
+
+def _calibrate_noise_floor(args: argparse.Namespace) -> int:
+    load_dotenv(override=False)
+    config = load_prompt_by_id(args.prompt, args.prompts_dir)
+
+    examples = _select_examples(args.data_dir, args.split, args.limit)
+    if not examples:
+        raise CalibrationError(f"no cases to evaluate for split {args.split!r}")
+
+    judge = _judge_for(args)
+    # A ceiling typed once means do not spend more than this, not do not spend
+    # more than this per repeat. The guard is per run, so the total is divided
+    # here, and the division is stated rather than left for an invoice to show.
+    per_repeat_budget = args.budget_usd / args.runs if args.budget_usd is not None else None
+    settings = RunnerConfig(
+        concurrency=args.concurrency,
+        use_cache=False,
+        budget_usd=per_repeat_budget,
+        judge=judge,
+        note=f"noise floor repeat ({args.runs} requested)",
+    )
+
+    cold = estimate_run_cost_usd(examples, config, judge=judge)
+    console.print(
+        _noise_plan_panel(
+            runs=args.runs,
+            cases=len(examples),
+            total=cold * args.runs if cold is not None else None,
+            per_repeat_budget=per_repeat_budget,
+            budget_usd=args.budget_usd,
+        )
+    )
+    if args.dry_run:
+        console.print("[yellow]--dry-run: nothing was called and nothing was recorded.[/yellow]")
+        return 0
+
+    with open_store(args.db) as store:
+        with Progress(
+            TextColumn("[bold]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=console,
+            transient=True,
+        ) as progress:
+            task = progress.add_task("repeats", total=args.runs)
+
+            def advance(done: int, _total: int, _run_id: str) -> None:
+                progress.update(task, completed=done)
+
+            measurement = asyncio.run(
+                measure_noise_floor(
+                    examples,
+                    config,
+                    store=store,
+                    settings=settings,
+                    repeats=args.runs,
+                    on_repeat=advance,
+                )
+            )
+
+        payload = noise_floor_section(
+            run_ids=measurement.run_ids,
+            per_grader=measurement.per_grader,
+            units=measurement.units,
+            cases=measurement.cases,
+            judged_cases=measurement.judged_cases,
+            cached=False,
+        )
+
+    console.rule("[bold]noise floor[/bold]")
+    if measurement.aborted:
+        console.print(
+            f"[yellow]A repeat aborted ({', '.join(measurement.aborted)}), so it scored a "
+            f"different subset and was excluded. {len(measurement.run_ids)} usable "
+            f"repeat(s).[/yellow]"
+        )
+    if not measurement.run_ids:
+        console.print("[red]No repeat completed, so there is no floor to report.[/red]")
+        return 1
+
+    _print_noise_table(payload, repeats=len(measurement.run_ids), spent=measurement.spent_usd)
+
+    report = write_section(_report_path(args), SECTION_NOISE_FLOOR, payload)
+    console.print()
+    _print_sections(report, SECTION_NOISE_FLOOR)
+    return 0
+
+
+def _stored_judge_sd(report: dict[str, Any]) -> float | None:
+    """The judged-score run-to-run sd, if a noise floor has been measured."""
+    section = report["sections"].get(SECTION_NOISE_FLOOR)
+    if not section or section.get("status") != STATUS_MEASURED:
+        return None
+    grader = section.get("graders", {}).get("summary_quality")
+    return float(grader["sd"]) if grader else None
+
+
+def _calibrate_mde(args: argparse.Namespace) -> int:
+    report_path = _report_path(args)
+    report = load_report(report_path)
+
+    with open_store(args.db) as store:
+        record = _resolve_run(store, args.run, judged=False, prefer_judged=True)
+        tier1 = store.aggregate_grader(record.run_id, "category_match")
+        tier2_rows = store.fetch_results(record.run_id, "summary_quality")
+
+    tier1_n = args.n if args.n is not None else tier1.n
+    pass_rate = args.pass_rate if args.pass_rate is not None else tier1.pass_rate
+    if tier1_n <= 0:
+        console.print(
+            f"[red]Run {record.run_id} recorded no tier-1 results, so there is no baseline "
+            f"to compute an MDE from.[/red]"
+        )
+        return 1
+
+    judge_sd = args.judge_sd if args.judge_sd is not None else _stored_judge_sd(report)
+    scores = [row.score for row in tier2_rows]
+
+    payload = mde_section(
+        tier1_n=tier1_n,
+        tier1_pass_rate=pass_rate,
+        tier2_n=len(scores),
+        tier2_scores=scores or None,
+        judge_run_sd=judge_sd,
+        discordant_rate=args.discordant_rate,
+        alpha=args.alpha,
+        power=args.power,
+        source_run_id=record.run_id,
+    )
+
+    console.rule("[bold]minimum detectable effect[/bold]")
+    console.print(
+        f"[dim]from {record.run_id}, at alpha={args.alpha}, power={args.power:.0%}. "
+        f"Reported per tier, in each tier's own units.[/dim]\n"
+    )
+
+    first = payload["tier1_category"]
+    console.print("[bold]tier 1 - category, exact McNemar on discordant pairs[/bold]")
+    console.print(f"  baseline: {first['observed_pass_rate'] * 100:.1f}% over n={first['n']}")
+    if first["mde_pass_rate_points"] is None:
+        console.print(f"  [yellow]{first['note']}[/yellow]")
+    else:
+        console.print(
+            f"  smallest detectable change: [bold]"
+            f"{first['mde_pass_rate_points'] * 100:.1f} percentage points[/bold] "
+            f"(about {first['mde_cases']:.1f} cases)"
+        )
+    console.print(
+        f"  floor: fewer than [bold]{first['min_flips_for_significance']}[/bold] "
+        f"one-directional flips can never reach significance, at any n"
+    )
+    console.print(
+        f"  [dim]discordant rate {first['discordant_rate']:.3f}, "
+        f"{first['discordant_rate_source']}[/dim]\n"
+    )
+
+    second = payload["tier2_summary"]
+    console.print("[bold]tier 2 - summary, paired bootstrap on the mean judged score[/bold]")
+    if second["mde_rubric_points"] is None:
+        console.print(f"  [yellow]{second['note']}[/yellow]")
+    else:
+        console.print(
+            f"  smallest detectable change: [bold]{second['mde_rubric_points']:.3f} "
+            f"rubric points[/bold] on a 1-5 scale, over n={second['n']}"
+        )
+        console.print(
+            f"  [dim]case sampling se {second['case_se']:.4f}"
+            + (
+                f", judge run-to-run sd {second['judge_run_sd']:.4f}"
+                if second["judge_run_sd"] is not None
+                else ", judge noise NOT included - no noise floor measured yet"
+            )
+            + "[/dim]"
+        )
+    console.print(f"  [dim]{second['assumptions']}[/dim]")
+    if second["judge_run_sd"] is None:
+        console.print(
+            "[yellow]Run `regressor calibrate noise-floor` first: without it this figure "
+            "counts case sampling only and understates how small a change the judge can "
+            "actually resolve.[/yellow]"
+        )
+
+    console.print(f"\n[dim]{payload['note']}[/dim]")
+    written = write_section(report_path, SECTION_MDE, payload)
+    console.print()
+    _print_sections(written, SECTION_MDE)
+    return 0
+
+
+# --- label ------------------------------------------------------------------
+
+
+def _rubric_reminder() -> Panel:
+    """The scale, shown to the labeller - and nothing about the judge's answer."""
+    return Panel(
+        "5  faithful, every actionable detail present, tight single sentence\n"
+        "4  faithful and actionable, but wordy or missing a minor detail\n"
+        "3  broadly right, yet omits an identifier or an ask an agent would need\n"
+        "2  misleading emphasis, or omits the main ask\n"
+        "1  states something the email does not support, or is unusable\n\n"
+        "Judge against the email. The reference is one good answer, not the only one - "
+        "do not mark a summary down for wording differently.",
+        title="scale",
+        border_style="dim",
+    )
+
+
+def _show_for_labelling(example: GoldenExample, item: JudgedSummary) -> None:
+    """Everything the judge saw, and nothing it said.
+
+    The email, the human reference and the candidate - the same three inputs the
+    judge was given, so the two opinions are formed on the same evidence. The
+    case's own `notes` and `difficulty` are withheld as well: both are hints a
+    labeller would lean on and the judge never had.
+    """
+    console.print(
+        Panel(
+            example.email_body,
+            title=f"email - subject: {example.email_subject or '(none)'}",
+            border_style="dim",
+        )
+    )
+    console.print(
+        Panel(
+            example.reference_summary or "[dim](none)[/dim]",
+            title="reference summary (human-written)",
+            border_style="dim",
+        )
+    )
+    console.print(Panel(item.candidate_summary, title="summary to score", border_style="cyan"))
+
+
+def _label_loop(
+    pending: Sequence[JudgedSummary],
+    *,
+    examples: dict[str, GoldenExample],
+    labeller: str,
+    record: RunRecord,
+    labels_path: Path,
+) -> int:
+    """Walk the pending summaries, writing each label as it is given.
+
+    Written one at a time rather than batched at the end: labelling fifty
+    summaries is a long sitting, and a crash or a Ctrl-C two thirds through
+    must not throw away the judgements already made.
+    """
+    written = 0
+    for position, item in enumerate(pending, start=1):
+        example = examples.get(item.example_id)
+        if example is None:
+            console.print(
+                f"[yellow]{item.example_id} is not in the dataset any more - skipping.[/yellow]"
+            )
+            continue
+
+        console.rule(f"[bold]{item.example_id}[/bold] [dim]({position} of {len(pending)})[/dim]")
+        _show_for_labelling(example, item)
+
+        answer = Prompt.ask(
+            "[bold]score[/bold] [dim](1-5, s to skip, q to stop)[/dim]",
+            choices=["1", "2", "3", "4", "5", "s", "q"],
+            show_choices=False,
+        )
+        if answer == "q":
+            console.print("[yellow]Stopped.[/yellow]")
+            break
+        if answer == "s":
+            continue
+
+        note = _ask_optional("note", "optional - why this score")
+        label = HumanLabel(
+            example_id=item.example_id,
+            summary_sha256=item.summary_sha256,
+            candidate_summary=item.candidate_summary,
+            score=int(answer),
+            labeller_id=labeller,
+            labelled_at=calibration_now(),
+            run_id=record.run_id,
+            rubric_hash=record.rubric_hash,
+            notes=note,
+        )
+        try:
+            append_human_label(labels_path, label)
+        except CalibrationError as exc:
+            console.print(f"[red]{exc}[/red]")
+            continue
+        written += 1
+    return written
+
+
+def _label(args: argparse.Namespace) -> int:
+    """Score judged summaries by hand, blind to what the judge said.
+
+    The judge's score and reason are deliberately never printed. Seeing either
+    would anchor the label, and an anchored label cannot measure whether the
+    judge is right - it would measure how persuasive its output is, and inflate
+    the agreement figure the file exists to produce.
+    """
+    labels_path = human_labels_path(args.calibration_dir)
+    examples = {example.id: example for example in load_examples(dataset_path(args.data_dir))}
+
+    with open_store(args.db) as store:
+        record = _resolve_run(store, args.run, judged=True)
+        judged = collect_judged_summaries(store, record.run_id)
+
+    existing = load_human_labels(labels_path)
+    pending = pending_for_labelling(judged, existing)
+    if args.limit is not None:
+        pending = pending[: args.limit]
+
+    console.rule(f"[bold]labelling summaries from {record.run_id}[/bold]")
+    console.print(
+        f"[dim]{len(judged)} judged summary(ies) in this run, {len(existing)} already "
+        f"labelled, {len(pending)} to go. The judge's score is hidden on purpose.[/dim]"
+    )
+    if not pending:
+        console.print("[green]Every judged summary in this run already has a label.[/green]")
+        return 0
+
+    labeller = _ask_nonempty("labeller_id", default=args.labeller)
+    console.print(_rubric_reminder())
+
+    written = _label_loop(
+        pending,
+        examples=examples,
+        labeller=labeller,
+        record=record,
+        labels_path=labels_path,
+    )
+
+    console.print(
+        f"\n[green]Wrote {written} label(s) to {labels_path}[/green]"
+        if written
+        else "\n[yellow]No labels were written.[/yellow]"
+    )
+    if written:
+        console.print(
+            "[dim]Next: regressor calibrate judge - compares these against the judge's "
+            "scores for the same summaries.[/dim]"
+        )
+    return 0
+
+
 # --- entry point ------------------------------------------------------------
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="regressor", description=__doc__)
-    parser.add_argument(
-        "--data-dir",
+def _add_report_flag(target: argparse.ArgumentParser) -> None:
+    target.add_argument(
+        "--report",
         type=Path,
         default=None,
-        help="directory holding the golden JSONL files (default: ./data/golden)",
+        help=f"where to merge the result (default: ./{REPORT_RELPATH})",
     )
-    # Not required: the container smoke check runs `python -m regressor` with no
-    # arguments and must exit 0, so a bare invocation prints status instead.
-    subparsers = parser.add_subparsers(dest="command")
 
-    # Grouped under `dataset` so later sessions can add sibling groups - `run`,
-    # `baseline`, `report` - without the top level becoming a flat pile of verbs.
+
+def _add_db_flag(target: argparse.ArgumentParser) -> None:
+    target.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help=f"run database to read (default: ./{DEFAULT_DB_RELPATH})",
+    )
+
+
+def _add_calibration_dir_flag(target: argparse.ArgumentParser) -> None:
+    target.add_argument(
+        "--calibration-dir",
+        type=Path,
+        default=None,
+        help="directory holding human_labels.jsonl (default: ./data/calibration)",
+    )
+
+
+def _add_dataset_commands(
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
     dataset_parser = subparsers.add_parser("dataset", help="author and check the golden dataset")
     dataset_sub = dataset_parser.add_subparsers(dest="dataset_command")
 
@@ -755,6 +1394,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="pre-fill annotator_id",
     )
 
+
+def _add_run_command(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     run_parser = subparsers.add_parser("run", help="evaluate a prompt over the golden dataset")
     run_parser.add_argument(
         "--prompt",
@@ -837,6 +1478,136 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the plan and the cost estimate, then exit without calling anything",
     )
+
+
+def _add_calibrate_commands(
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
+    calibrate_parser = subparsers.add_parser(
+        "calibrate", help="measure how much the measurements themselves can be trusted"
+    )
+    calibrate_sub = calibrate_parser.add_subparsers(dest="calibrate_command")
+
+    judge_parser = calibrate_sub.add_parser(
+        "judge", help="agreement between the LLM judge and human labels"
+    )
+    judge_parser.add_argument(
+        "--run",
+        default=None,
+        help="run to calibrate against (default: the latest completed judged run)",
+    )
+    _add_db_flag(judge_parser)
+    _add_calibration_dir_flag(judge_parser)
+    _add_report_flag(judge_parser)
+
+    annotators_parser = calibrate_sub.add_parser(
+        "annotators", help="agreement between the primary and secondary annotator"
+    )
+    _add_report_flag(annotators_parser)
+
+    noise_parser = calibrate_sub.add_parser(
+        "noise-floor", help="spread of an unchanged config over repeated runs"
+    )
+    noise_parser.add_argument("--prompt", required=True, help="prompt id to repeat")
+    noise_parser.add_argument(
+        "--prompts-dir", type=Path, default=None, help="directory holding prompt YAML"
+    )
+    noise_parser.add_argument(
+        "--runs",
+        type=int,
+        default=10,
+        help="how many times to repeat the unchanged config (default: 10)",
+    )
+    noise_parser.add_argument(
+        "--split", choices=SPLIT_CHOICES, default="dev", help="which cases to evaluate"
+    )
+    noise_parser.add_argument(
+        "--limit", type=int, default=None, help="first N cases only, for a cheaper floor"
+    )
+    noise_parser.add_argument(
+        "--concurrency", type=int, default=DEFAULT_CONCURRENCY, help="cases in flight per repeat"
+    )
+    noise_parser.add_argument(
+        "--budget-usd",
+        type=float,
+        default=None,
+        help="total ceiling across every repeat, divided evenly between them",
+    )
+    noise_parser.add_argument(
+        "--no-judge", action="store_true", help="measure the tier-1 floor only"
+    )
+    noise_parser.add_argument("--judge-snapshot", default=None, help="pinned judge snapshot")
+    noise_parser.add_argument(
+        "--dry-run", action="store_true", help="print the plan and the estimate, then stop"
+    )
+    _add_db_flag(noise_parser)
+    _add_report_flag(noise_parser)
+
+    mde_parser = calibrate_sub.add_parser(
+        "mde", help="smallest change each tier could actually detect"
+    )
+    mde_parser.add_argument(
+        "--run", default=None, help="run supplying the baseline (default: the latest completed)"
+    )
+    mde_parser.add_argument(
+        "--n", type=int, default=None, help="override the case count for tier 1"
+    )
+    mde_parser.add_argument(
+        "--pass-rate", type=float, default=None, help="override the observed tier-1 pass rate"
+    )
+    mde_parser.add_argument(
+        "--discordant-rate",
+        type=float,
+        default=None,
+        help="measured proportion of cases that flip between two runs; defaults to "
+        "2p(1-p), which describes an unrelated system rather than the next revision "
+        "of this prompt",
+    )
+    mde_parser.add_argument(
+        "--judge-sd",
+        type=float,
+        default=None,
+        help="override the judged-score run-to-run sd (default: the measured noise floor)",
+    )
+    mde_parser.add_argument("--alpha", type=float, default=ALPHA, help="significance level")
+    mde_parser.add_argument("--power", type=float, default=POWER, help="target power")
+    _add_db_flag(mde_parser)
+    _add_report_flag(mde_parser)
+
+
+def _add_label_command(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    label_parser = subparsers.add_parser(
+        "label", help="score judged summaries by hand, blind to the judge's score"
+    )
+    label_parser.add_argument(
+        "--run", default=None, help="run whose summaries to label (default: the latest judged)"
+    )
+    label_parser.add_argument("--labeller", default=None, help="pre-fill labeller_id")
+    label_parser.add_argument(
+        "--limit", type=int, default=None, help="label at most N summaries this sitting"
+    )
+    _add_db_flag(label_parser)
+    _add_calibration_dir_flag(label_parser)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="regressor", description=__doc__)
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="directory holding the golden JSONL files (default: ./data/golden)",
+    )
+    # Not required: the container smoke check runs `python -m regressor` with no
+    # arguments and must exit 0, so a bare invocation prints status instead.
+    subparsers = parser.add_subparsers(dest="command")
+
+    # Grouped under `dataset` so later sessions can add sibling groups - `run`,
+    # `baseline`, `report` - without the top level becoming a flat pile of verbs.
+    _add_dataset_commands(subparsers)
+    _add_run_command(subparsers)
+    _add_calibrate_commands(subparsers)
+    _add_label_command(subparsers)
     return parser
 
 
@@ -846,6 +1617,9 @@ def _print_status() -> None:
     console.print("  regressor dataset validate [--secondary]   check the dataset")
     console.print("  regressor dataset add [--secondary]        author one example")
     console.print("  regressor run --prompt <id>                evaluate a prompt")
+    console.print("  regressor calibrate judge|annotators       check the graders")
+    console.print("  regressor calibrate noise-floor|mde        check the sensitivity")
+    console.print("  regressor label                            score summaries by hand")
     console.print(
         "\n[dim]Baseline comparison, the run report and Slack alerting arrive in a "
         "later session.[/dim]"
@@ -863,11 +1637,28 @@ def _dispatch_dataset(args: argparse.Namespace) -> int:
     return 2
 
 
+def _dispatch_calibrate(args: argparse.Namespace) -> int:
+    if args.calibrate_command == "judge":
+        return _calibrate_judge(args)
+    if args.calibrate_command == "annotators":
+        return _calibrate_annotators(args)
+    if args.calibrate_command == "noise-floor":
+        return _calibrate_noise_floor(args)
+    if args.calibrate_command == "mde":
+        return _calibrate_mde(args)
+    console.print("[red]Pick a calibration: judge, annotators, noise-floor or mde.[/red]")
+    return 2
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "dataset":
         return _dispatch_dataset(args)
     if args.command == "run":
         return _run(args)
+    if args.command == "calibrate":
+        return _dispatch_calibrate(args)
+    if args.command == "label":
+        return _label(args)
     console.print(f"[red]Unknown command {args.command!r}[/red]")
     return 2
 
@@ -881,7 +1672,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return _dispatch(args)
-    except DatasetError as exc:
+    except (DatasetError, CalibrationError, PromptError, PricingError, RunnerError) as exc:
+        # Every one of these means an input was wrong - a missing prompt file, an
+        # unpriced model under a ceiling, a run id that is not there. They are
+        # reported identically because the user's next move is the same: fix the
+        # argument. Only unexpected failures are left to raise.
         console.print(f"[red]{exc}[/red]")
         return 1
     except KeyboardInterrupt:

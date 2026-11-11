@@ -50,6 +50,8 @@ from regressor.pricing import (
     require_price,
 )
 from regressor.store import (
+    KIND_CALIBRATION,
+    KIND_EVAL,
     ResultRow,
     RunRecord,
     Store,
@@ -260,6 +262,10 @@ class RunnerConfig:
     retry: RetryPolicy = field(default_factory=RetryPolicy)
     judge: JudgeConfig | None = None
     note: str | None = None
+    # Why this run exists. `eval` measures a prompt and may become a baseline;
+    # `calibration` is a deliberate repeat that measures the instrument and
+    # must not. See `regressor.store.KIND_CALIBRATION`.
+    kind: str = KIND_EVAL
 
     def __post_init__(self) -> None:
         if self.concurrency < 1:
@@ -486,9 +492,17 @@ class _Executor:
         # Failures are cached too. A recorded failure is a data point about this
         # prompt and this model, and silently re-asking on the next run would
         # make a flaky provider look like a flaky prompt.
-        self.store.cache_put(
-            key, result, prompt_hash=self.config.content_hash, sample_index=sample_index
-        )
+        #
+        # A calibration repeat writes nothing. Its responses are throwaway
+        # samples of one key, so last-write-wins would let a single arbitrary
+        # repeat define what every later cached eval sees - measured here as a
+        # baseline that moved a percentage point because a noise repeat ended
+        # on the unlucky answer. Calibration measures the instrument; it must
+        # not modify what the instrument later reads.
+        if self.options.kind != KIND_CALIBRATION:
+            self.store.cache_put(
+                key, result, prompt_hash=self.config.content_hash, sample_index=sample_index
+            )
         return result, False
 
     async def _grade(
@@ -527,7 +541,14 @@ class _Executor:
             result=result,
             judge=self.options.judge if judge_allowed else None,
             judge_client=self.judge_client if judge_allowed else None,
-            judge_cache=self.store if self.options.use_cache else None,
+            # Same reasoning as the response cache: a calibration repeat neither
+            # reads nor writes it. Reading would make the judge look perfectly
+            # deterministic, which is the quantity being measured.
+            judge_cache=(
+                self.store
+                if self.options.use_cache and self.options.kind != KIND_CALIBRATION
+                else None
+            ),
         )
 
         verdicts: list[GraderResult | None] = []
@@ -646,9 +667,11 @@ async def run_eval(
             prompt_hash=config.content_hash,
             model_snapshot=config.model_snapshot,
             judge_snapshot=options.judge.model_snapshot if options.judge else None,
+            rubric_hash=options.judge.rubric_hash if options.judge else None,
             dataset_hash=dataset_hash(examples),
             git_sha=git_sha(),
             samples=options.samples,
+            kind=options.kind,
             note=options.note,
         )
     )

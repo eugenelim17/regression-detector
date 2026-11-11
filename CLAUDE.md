@@ -32,8 +32,18 @@ opaque number.
 
 **Tier 1 - deterministic category matching.** The predicted category is
 compared to the human-authored label by exact match. No model is involved in
-grading. This tier is cheap, perfectly reproducible, and any movement in it is
-a real signal. It is the tier that gates the build hardest.
+grading. This tier is cheap, the *grading* is perfectly reproducible, and it is
+the tier that gates the build hardest.
+
+What is not reproducible is the model underneath. Measured in session 5 over
+three identical runs of `v1_baseline` at temperature 0: one case of 96
+(`gold_0031`) changes category between runs, giving the tier-1 pass rate a span
+of about one percentage point with nothing changed at all. So the earlier claim
+here - that any movement in tier 1 is a real signal - was wrong, and the
+correct version is that any movement *above the measured floor* is a real
+signal. Greedy decoding is not bit-stable at the provider, and a system built
+on the assumption that it is would report its first regression on its own
+noise.
 
 **Tier 2 - judged summary quality.** The summary is scored by an LLM judge
 against a rubric (faithfulness to the source email, coverage of the actionable
@@ -45,9 +55,12 @@ Consequences for anything built here:
 
 - Report the two tiers **separately**. A blended score lets a tier-1 accuracy
   drop hide behind a tier-2 gain.
-- Tier-2 thresholds must be justified against measured judge noise, not picked
-  by feel. Establish a run-to-run variance baseline before choosing a delta
-  that counts as a regression.
+- Thresholds in **either** tier must be justified against a measured noise
+  floor, not picked by feel. `regressor calibrate noise-floor` establishes it by
+  running an unchanged config repeatedly with the cache off; `regressor
+  calibrate mde` turns it into the smallest change each tier can actually
+  detect. A threshold inside a tier's MDE cannot tell a regression from the
+  instrument.
 - The judge is itself a dependency with a pinned snapshot. Changing the judge
   model or the rubric invalidates historical tier-2 baselines; treat that as a
   baseline reset and say so explicitly in the report.
@@ -132,6 +145,13 @@ uv run regressor run --prompt v1_baseline --dry-run      # plan and cost only
 uv run regressor run --prompt v1_baseline --no-judge     # tier 1 only
 uv run regressor run --prompt v1_baseline --budget-usd 0.50
 uv run regressor run --prompt v1_baseline --samples 5 --no-cache
+
+# Calibrate the instruments. All four write into reports/calibration.json.
+uv run regressor calibrate annotators          # ground-truth reproducibility
+uv run regressor calibrate judge               # judge vs human labels
+uv run regressor calibrate noise-floor --prompt v1_baseline --runs 10
+uv run regressor calibrate mde                 # smallest detectable change
+uv run regressor label                         # score summaries, judge hidden
 ```
 
 Use `uv run <cmd>` rather than `pip`, a hand-rolled virtualenv, or a bare
@@ -356,10 +376,95 @@ keeps what was already graded, and records the run as `aborted`, never
 run, because failing a build needs a baseline to compare against and a
 threshold picked by feel is exactly what the two-tier rule forbids.
 
+Session 5 complete: the calibration toolkit - four commands that measure the
+instruments rather than the feature. `stats.py` holds the arithmetic as pure
+functions of their arguments, because it is the part where a wrong answer looks
+most authoritative: Cohen's kappa weighted or unweighted, the exact McNemar
+p-value, both minimum-detectable-effect calculations, and the repeat summaries.
+Every statistic that is undefined returns None with the reason attached rather
+than a plausible number - two raters who both answered 5 to everything have
+perfect raw agreement and an undefined kappa, and on a good prompt that is the
+common case rather than a corner one.
+
+`calibrate judge` compares stored judge scores against human labels as a
+quadratic-weighted kappa, because the scores are ordinal and being one point
+out is not the same mistake as being four points out. The confusion matrix is
+recorded with the coefficient, since kappa alone cannot distinguish a judge
+that is systematically one point generous - a rubric problem - from one that
+scatters symmetrically, which is a noise problem, and the two have different
+fixes. Labels are fingerprinted by the exact summary text they were written
+against and by the rubric hash in force at the time; a label whose summary this
+run did not produce, or which was written under a different rubric, is reported
+as excluded rather than quietly counted, because the alternative is comparing a
+human's opinion of one text with the judge's opinion of another.
+
+`regressor label` is the human half. It shows the email, the human reference
+and the candidate summary - the same three things the judge saw - and never the
+judge's score or its reasoning. An anchored label cannot measure whether the
+judge is right; it measures how persuasive the judge's output is, and would
+inflate the very agreement figure the file exists to produce. The case's own
+`notes` and `difficulty` are withheld for the same reason: both are hints the
+judge never had. Labels are written one at a time as they are given, so a long
+sitting interrupted two thirds through keeps its judgements.
+
+`calibrate noise-floor` repeats an unchanged config with the cache forced off.
+This is the one command in the project that is meant to spend money on work it
+has already done: a replayed response is identical by construction, so a cached
+repeat would report a floor of exactly zero and license a threshold of any
+size. The first measurement is the reason the two-tier section above was
+rewritten - tier 1 moves by about a percentage point with nothing changed,
+traced to a single case of 96 flipping category at temperature 0. A
+`--budget-usd` typed here is the total across every repeat and is divided
+between them, rather than quietly becoming a per-repeat ceiling.
+
+`calibrate mde` turns the floor into the smallest change each tier could
+actually notice, reported per tier and never combined: percentage points of
+pass rate for tier 1 via the exact McNemar test, rubric points out of five for
+tier 2 via the paired bootstrap. The tier-1 figure depends entirely on the
+discordant rate - the proportion of cases that flip - and that number is not
+assumable. Measured between two identical runs it is 0.007, which correctly
+says two identical runs are indistinguishable; assumed as 2p(1-p) it is 0.23,
+which describes an unrelated system and yields 13.5 points. The truth for a
+real prompt edit lies between and is unknowable until the edit exists, so the
+comparison step must measure it from the actual pair of runs being compared
+rather than inherit an assumption. The floor that holds regardless: fewer than
+six one-directional flips cannot reach significance at any n, so on 96 cases a
+change that quietly breaks 3% of inputs is invisible.
+
+All four write into `reports/calibration.json`, merging rather than
+overwriting, because the measurements cost different things - the noise floor
+needs real calls, the judge needs a person - and running one must not erase
+another. An absent measurement is recorded as `unmeasured` with its reason and
+the command that would fix it, never as a zero and never by omitting the
+section.
+
+A run now records **why** it happened, as `runs.kind`: `eval` measures a prompt
+and may serve as a baseline, `calibration` is a deliberate duplicate that may
+not. Two problems made that necessary, both found by asking the store for a
+baseline the way a comparison would. `latest_complete_run` returned the most
+recent noise-floor repeat - and specifically the unluckiest one - so the first
+comparison ever run would have measured a prompt against the instrument's worst
+moment; it now requires `kind = 'eval'` and a matching `dataset_hash`, the
+latter so a `--limit 5` smoke run cannot be the baseline for a 96-case
+evaluation. A legacy row whose kind is NULL is excluded rather than assumed to
+be an eval, because some of those rows *were* calibration repeats and assuming
+otherwise would readmit exactly what the column exists to keep out.
+
+The second problem was worse, because it was silent. A calibration repeat
+bypasses the cache for reads but was still writing its responses back, so one
+arbitrary repeat's answer became what every later cached eval saw: the
+recorded tier-1 baseline moved from 87.5% to 86.5% with no prompt change at
+all, because a noise repeat happened to end on the unlucky answer for
+`gold_0031`. Calibration runs now neither read nor write either cache. Reading
+would make the judge look perfectly deterministic, which is the quantity being
+measured; writing lets the instrument modify what it is measuring.
+
 **Not implemented yet**: baseline storage and comparison, the run report, and
-Slack alerting - `dataset` and `run` are the CLI commands that exist. Runs are
-recorded with everything a comparison needs (`latest_complete_run` is already
-there), but nothing yet reads two runs, applies McNemar to the tier-1
-discordant pairs, or decides that a delta is a regression. The secondary
-annotation file is still empty, so inter-annotator agreement remains unmeasured
-and is listed in the README as an accepted limitation.
+Slack alerting. Runs are recorded with everything a comparison needs, and the
+calibration now says what a comparison would have to clear, but nothing yet
+reads two runs, measures the discordant rate between them, or decides that a
+delta is a regression. Two calibrations are still `unmeasured` by state rather
+than by omission: the secondary annotation file is empty, so the ground truth's
+own reproducibility is unknown and bounds every tier-1 claim; and no human
+summary labels have been written, so the judge has never been checked against a
+person.

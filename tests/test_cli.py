@@ -4,15 +4,24 @@ These drive `main()` directly with an explicit --data-dir, so no test ever
 touches the real `data/golden/` files.
 """
 
+import asyncio
 import json
 from pathlib import Path
 
 import pytest
 
+from regressor.calibration import load_human_labels
 from regressor.cli import _select_examples, main
-from regressor.dataset import DATASET_FILENAME, SECONDARY_FILENAME, GoldenExample
+from regressor.dataset import (
+    DATASET_FILENAME,
+    SECONDARY_FILENAME,
+    GoldenExample,
+    load_examples,
+)
+from regressor.judge import JudgeConfig
+from regressor.runner import RunnerConfig, run_eval
 from regressor.store import open_store
-from tests.factories import MODEL, UNPRICED_MODEL, golden
+from tests.factories import MODEL, UNPRICED_MODEL, golden, prompt_config
 from tests.stubs import StubProvider, classification, verdict
 
 
@@ -292,3 +301,399 @@ def test_select_examples_filters_by_split_and_limit(tmp_path: Path) -> None:
     assert len(_select_examples(data_dir, "holdout", None)) == 1
     assert len(_select_examples(data_dir, "all", None)) == 3
     assert len(_select_examples(data_dir, "all", 2)) == 2
+
+
+# --- calibrate and label ----------------------------------------------------
+#
+# The sharpest test in this group is the blind-labelling one: the label flow
+# must never print the judge's score or reason, because a labeller who has seen
+# them is no longer an independent rater and the kappa would measure how
+# persuasive the judge's output is.
+
+
+async def judged_run_in(db: Path, data_dir: Path, *, score: int = 4) -> str:
+    """Record one judged run in `db`, with no provider calls."""
+    examples = load_examples(data_dir / DATASET_FILENAME)
+    provider = StubProvider(
+        feature=[classification(category="billing", summary="Charged twice for INV-4417.")],
+        judge=[verdict(score=score, reason="OMITTED-JUDGE-REASONING-MARKER")],
+    )
+    with open_store(db) as store:
+        summary = await run_eval(
+            examples,
+            prompt_config(),
+            store=store,
+            settings=RunnerConfig(judge=JudgeConfig()),
+            client=provider.client,
+        )
+    return summary.run_id
+
+
+def judged_fixture(tmp_path: Path, *, score: int = 4) -> tuple[Path, Path, str]:
+    prompt_file(tmp_path)
+    data_dir = dataset_with(
+        tmp_path,
+        golden(
+            "gold_0001",
+            expected="billing",
+            reference_summary="Customer reports a duplicate charge on INV-4417.",
+        ),
+    )
+    db = tmp_path / "runs.db"
+    run_id = asyncio.run(judged_run_in(db, data_dir, score=score))
+    return data_dir, db, run_id
+
+
+def calibrate_argv(tmp_path: Path, subcommand: str, *extra: str) -> list[str]:
+    return [
+        "--data-dir",
+        str(tmp_path / "data"),
+        "calibrate",
+        subcommand,
+        "--report",
+        str(tmp_path / "calibration.json"),
+        *extra,
+    ]
+
+
+def test_calibrate_annotators_reports_unmeasured_without_failing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An empty secondary file is a known limitation, not a broken state."""
+    dataset_with(tmp_path, golden("gold_0001"))
+    (tmp_path / "data" / SECONDARY_FILENAME).write_text("", encoding="utf-8")
+
+    code = main(calibrate_argv(tmp_path, "annotators"))
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Unmeasured" in out
+    assert "one annotator" in out
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    assert report["sections"]["annotators"]["status"] == "unmeasured"
+
+
+def test_calibrate_annotators_measures_the_overlap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dataset_with(
+        tmp_path, golden("gold_0001", expected="billing"), golden("gold_0002", expected="technical")
+    )
+    (tmp_path / "data" / SECONDARY_FILENAME).write_text(
+        golden("gold_0001", expected="billing").to_json_line()
+        + "\n"
+        + golden("gold_0002", expected="account").to_json_line()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    code = main(calibrate_argv(tmp_path, "annotators"))
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "kappa" in out
+    assert "ceiling on tier 1" in out
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    assert report["sections"]["annotators"]["overlap"] == 2
+
+
+def test_calibrate_judge_is_unmeasured_until_labels_exist(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, db, run_id = judged_fixture(tmp_path)
+
+    code = main(
+        calibrate_argv(
+            tmp_path,
+            "judge",
+            "--db",
+            str(db),
+            "--calibration-dir",
+            str(tmp_path / "calibration"),
+        )
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "no human labels" in out
+    assert "regressor label" in out
+    assert run_id in out
+
+
+def test_calibrate_mde_reports_both_tiers_separately(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, db, _ = judged_fixture(tmp_path)
+
+    code = main(calibrate_argv(tmp_path, "mde", "--db", str(db)))
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "tier 1 - category" in out
+    assert "tier 2 - summary" in out
+    assert "McNemar" in out
+    assert "bootstrap" in out
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    section = report["sections"]["mde"]
+    assert "tier1_category" in section
+    assert "tier2_summary" in section
+
+
+def test_calibrate_mde_says_when_the_noise_floor_is_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, db, _ = judged_fixture(tmp_path)
+
+    main(calibrate_argv(tmp_path, "mde", "--db", str(db)))
+
+    out = capsys.readouterr().out
+    # Asserted on the recorded payload rather than the rendered prose, which
+    # rich re-wraps to the terminal width.
+    assert "calibrate noise-floor" in out
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    assert report["sections"]["mde"]["tier2_summary"]["judge_run_sd"] is None
+
+
+def test_calibrate_mde_refuses_an_unknown_run(tmp_path: Path) -> None:
+    _, db, _ = judged_fixture(tmp_path)
+    assert main(calibrate_argv(tmp_path, "mde", "--db", str(db), "--run", "run_nope")) == 1
+
+
+def test_calibrate_noise_floor_dry_run_spends_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prompt_file(tmp_path)
+    dataset_with(tmp_path, golden("gold_0001"))
+
+    code = main(
+        calibrate_argv(
+            tmp_path,
+            "noise-floor",
+            "--prompt",
+            "t_cli",
+            "--prompts-dir",
+            str(tmp_path / "prompts"),
+            "--db",
+            str(tmp_path / "runs.db"),
+            "--runs",
+            "3",
+            "--no-judge",
+            "--dry-run",
+        )
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "cache bypassed" in out
+    assert "noise floor of exactly zero" in out
+    assert not (tmp_path / "runs.db").exists()
+
+
+def test_calibrate_noise_floor_measures_the_spread(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompt_file(tmp_path)
+    dataset_with(
+        tmp_path,
+        golden("gold_0001", expected="billing"),
+        golden("gold_0002", body="A different problem.", expected="billing"),
+    )
+    # One case flips category between repeats, so the floor is not zero.
+    provider = StubProvider(
+        feature=[
+            classification(category="billing"),
+            classification(category="billing"),
+            classification(category="billing"),
+            classification(category="general"),
+        ]
+    )
+    monkeypatch.setattr("regressor.runner.get_client", lambda: provider.client)
+
+    code = main(
+        calibrate_argv(
+            tmp_path,
+            "noise-floor",
+            "--prompt",
+            "t_cli",
+            "--prompts-dir",
+            str(tmp_path / "prompts"),
+            "--db",
+            str(tmp_path / "runs.db"),
+            "--runs",
+            "2",
+            "--no-judge",
+        )
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "spread of an unchanged config" in out
+    assert provider.feature_calls == 4
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    section = report["sections"]["noise_floor"]
+    assert section["cache_bypassed"] is True
+    assert section["repeats"] == 2
+    assert section["graders"]["category_match"]["span"] > 0
+
+
+def test_calibrate_noise_floor_needs_two_repeats(tmp_path: Path) -> None:
+    prompt_file(tmp_path)
+    dataset_with(tmp_path, golden("gold_0001"))
+
+    assert (
+        main(
+            calibrate_argv(
+                tmp_path,
+                "noise-floor",
+                "--prompt",
+                "t_cli",
+                "--prompts-dir",
+                str(tmp_path / "prompts"),
+                "--db",
+                str(tmp_path / "runs.db"),
+                "--runs",
+                "1",
+                "--no-judge",
+            )
+        )
+        == 1
+    )
+
+
+def scripted_answers(monkeypatch: pytest.MonkeyPatch, answers: list[str]) -> None:
+    """Drive the interactive prompts in order."""
+    queue = list(answers)
+
+    def ask(*_args: object, **_kwargs: object) -> str:
+        if not queue:
+            raise AssertionError("the label flow asked more questions than expected")
+        return queue.pop(0)
+
+    monkeypatch.setattr("regressor.cli.Prompt.ask", staticmethod(ask))
+
+
+def test_label_never_shows_the_judges_score_or_reasoning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seeing either would anchor the label and inflate the agreement figure."""
+    _, db, _ = judged_fixture(tmp_path, score=5)
+    scripted_answers(monkeypatch, ["tester", "3", ""])
+
+    code = main(
+        [
+            "--data-dir",
+            str(tmp_path / "data"),
+            "label",
+            "--db",
+            str(db),
+            "--calibration-dir",
+            str(tmp_path / "calibration"),
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "OMITTED-JUDGE-REASONING-MARKER" not in out
+    assert "hidden on purpose" in out
+    # The email, the reference and the candidate are shown - the same three
+    # things the judge saw.
+    assert "summary to score" in out
+    assert "reference summary" in out
+
+    labels = load_human_labels(tmp_path / "calibration" / "human_labels.jsonl")
+    assert len(labels) == 1
+    assert labels[0].score == 3
+    assert labels[0].labeller_id == "tester"
+
+
+def test_label_then_calibrate_judge_measures_the_disagreement(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, db, _ = judged_fixture(tmp_path, score=5)
+    scripted_answers(monkeypatch, ["tester", "3", ""])
+    main(
+        [
+            "--data-dir",
+            str(tmp_path / "data"),
+            "label",
+            "--db",
+            str(db),
+            "--calibration-dir",
+            str(tmp_path / "calibration"),
+        ]
+    )
+    capsys.readouterr()
+
+    code = main(
+        calibrate_argv(
+            tmp_path,
+            "judge",
+            "--db",
+            str(db),
+            "--calibration-dir",
+            str(tmp_path / "calibration"),
+        )
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "2.00 points above" in out
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    section = report["sections"]["judge"]
+    assert section["status"] == "measured"
+    assert section["matched"] == 1
+    assert section["mean_judge_minus_human"] == 2.0
+
+
+def test_label_stops_on_request(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, db, _ = judged_fixture(tmp_path)
+    scripted_answers(monkeypatch, ["tester", "q"])
+
+    code = main(
+        [
+            "--data-dir",
+            str(tmp_path / "data"),
+            "label",
+            "--db",
+            str(db),
+            "--calibration-dir",
+            str(tmp_path / "calibration"),
+        ]
+    )
+
+    assert code == 0
+    assert "No labels were written" in capsys.readouterr().out
+    assert not (tmp_path / "calibration" / "human_labels.jsonl").exists()
+
+
+def test_calibrate_mde_prefers_a_judged_baseline_over_a_newer_tier_one_run(
+    tmp_path: Path,
+) -> None:
+    """A --no-judge noise-floor repeat is often the newest run on disk.
+
+    Defaulting to it would report that tier 2 has no sensitivity while a judged
+    baseline sat one row behind it.
+    """
+    data_dir, db, judged_id = judged_fixture(tmp_path)
+    provider = StubProvider(feature=[classification(category="billing")])
+    with open_store(db) as store:
+        later = asyncio.run(
+            run_eval(
+                load_examples(data_dir / DATASET_FILENAME),
+                prompt_config(),
+                store=store,
+                settings=RunnerConfig(judge=None, use_cache=False),
+                client=provider.client,
+            )
+        )
+    assert later.run_id != judged_id
+
+    code = main(calibrate_argv(tmp_path, "mde", "--db", str(db)))
+
+    assert code == 0
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    section = report["sections"]["mde"]
+    assert section["source_run_id"] == judged_id
+    assert section["tier2_summary"]["n"] > 0

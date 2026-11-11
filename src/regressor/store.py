@@ -47,6 +47,28 @@ DEFAULT_DB_RELPATH = Path(".regressor") / "runs.db"
 # same prompt disagree.
 SCHEMA_VERSION = 1
 
+# Why a run happened, which decides whether it may serve as a baseline.
+#
+# `eval` is a measurement of a prompt: a candidate baseline. `calibration` is a
+# deliberate duplicate of a run that already exists - a noise-floor repeat -
+# made to measure the instrument rather than the feature. Those repeats are
+# chosen for being redundant, and one of them is by definition the unluckiest
+# run in the log, so treating the most recent as a known-good baseline would
+# compare the next prompt against an artifact of the measurement. Recording the
+# intent is the only honest way to tell them apart; inferring it from a
+# free-text note would make a baseline depend on how someone worded a flag.
+KIND_EVAL = "eval"
+KIND_CALIBRATION = "calibration"
+RUN_KINDS = (KIND_EVAL, KIND_CALIBRATION)
+
+# Rows written before this column existed carry NULL, and `None` is kept as a
+# distinct third state rather than back-filled to `eval`. Those runs really did
+# not record why they happened, and the calibration commands that produce
+# duplicates already existed for some of them - so assuming `eval` would
+# silently readmit the exact noise-floor repeat this column exists to exclude.
+# Unknown intent is therefore not a baseline candidate, which costs nothing: a
+# real comparison starts by recording a fresh baseline anyway.
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     run_id          TEXT PRIMARY KEY,
@@ -57,10 +79,12 @@ CREATE TABLE IF NOT EXISTS runs (
     prompt_hash     TEXT NOT NULL,
     model_snapshot  TEXT NOT NULL,
     judge_snapshot  TEXT,
+    rubric_hash     TEXT,
     dataset_hash    TEXT NOT NULL,
     git_sha         TEXT,
     samples         INTEGER NOT NULL,
     schema_version  INTEGER NOT NULL,
+    kind            TEXT,
     note            TEXT
 );
 
@@ -209,6 +233,12 @@ class RunRecord:
     dataset_hash: str
     git_sha: str | None
     samples: int
+    # The rubric is half of what a tier-2 score means. Recording the snapshot
+    # without it would leave a stored judged score unattributable: per
+    # CLAUDE.md a rubric edit invalidates tier-2 history exactly like a model
+    # swap, and a reader cannot see that happen without this column.
+    rubric_hash: str | None = None
+    kind: str | None = KIND_EVAL
     schema_version: int = SCHEMA_VERSION
     note: str | None = None
 
@@ -310,9 +340,9 @@ class Store:
         self._connection.execute(
             """
             INSERT INTO runs (run_id, started_at, finished_at, status, prompt_id, prompt_hash,
-                              model_snapshot, judge_snapshot, dataset_hash, git_sha, samples,
-                              schema_version, note)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              model_snapshot, judge_snapshot, rubric_hash, dataset_hash,
+                              git_sha, samples, schema_version, kind, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record.run_id,
@@ -323,10 +353,12 @@ class Store:
                 record.prompt_hash,
                 record.model_snapshot,
                 record.judge_snapshot,
+                record.rubric_hash,
                 record.dataset_hash,
                 record.git_sha,
                 record.samples,
                 record.schema_version,
+                record.kind,
                 record.note,
             ),
         )
@@ -349,20 +381,41 @@ class Store:
         ).fetchall()
         return tuple(_run_from_row(row) for row in rows)
 
-    def latest_complete_run(self, prompt_hash: str, model_snapshot: str) -> RunRecord | None:
-        """The most recent run that finished, for a given prompt and model.
+    def latest_complete_run(
+        self,
+        prompt_hash: str,
+        model_snapshot: str,
+        *,
+        dataset_hash: str | None = None,
+        kind: str = KIND_EVAL,
+    ) -> RunRecord | None:
+        """The most recent run usable as a baseline for this prompt and model.
 
-        Aborted and in-flight runs are excluded: a partial run's scores are a
-        sample of the dataset, and comparing against one would report a
-        regression that is really just a different set of cases.
+        Three filters, each closing a way a comparison could be quietly wrong:
+
+        - **status** must be `complete`. A partial run scored a subset of the
+          cases, so a delta against it is partly a change of sample.
+        - **kind** must match exactly, so a calibration repeat is excluded -
+          it is a deliberate duplicate made to measure the instrument, and the
+          most recent one is as likely as not to be the unluckiest run in the
+          log. A legacy row whose kind is NULL is excluded too; see the note
+          beside `KIND_EVAL` for why unknown intent is not assumed to be an
+          eval.
+        - **dataset_hash**, when given, must match. This is what keeps a
+          `--limit 5` smoke run from serving as the baseline for a 96-case
+          evaluation: both are `complete` and both are `eval`, and only the
+          dataset hash says they measured different things. Callers that intend
+          to compare against a different case set must say so by omitting it.
         """
+        clauses = ["status = 'complete'", "prompt_hash = ?", "model_snapshot = ?", "kind = ?"]
+        parameters: list[str] = [prompt_hash, model_snapshot, kind]
+        if dataset_hash is not None:
+            clauses.append("dataset_hash = ?")
+            parameters.append(dataset_hash)
         row = self._connection.execute(
-            """
-            SELECT * FROM runs
-            WHERE status = 'complete' AND prompt_hash = ? AND model_snapshot = ?
-            ORDER BY started_at DESC, run_id DESC LIMIT 1
-            """,
-            (prompt_hash, model_snapshot),
+            f"SELECT * FROM runs WHERE {' AND '.join(clauses)} "  # noqa: S608 - fixed clauses
+            f"ORDER BY started_at DESC, run_id DESC LIMIT 1",
+            tuple(parameters),
         ).fetchone()
         return _run_from_row(row) if row is not None else None
 
@@ -589,6 +642,20 @@ class Store:
         return int(row["n"] or 0)
 
 
+def _optional_column(row: sqlite3.Row, name: str) -> str | None:
+    """Read a column that an older database file may not have.
+
+    Rows written before a column existed are still readable, which is what
+    keeps an additive schema change from forcing a reader to throw away runs
+    that cost real money to produce.
+    """
+    try:
+        value = row[name]
+    except (IndexError, KeyError):
+        return None
+    return str(value) if value is not None else None
+
+
 def _run_from_row(row: sqlite3.Row) -> RunRecord:
     return RunRecord(
         run_id=str(row["run_id"]),
@@ -599,10 +666,12 @@ def _run_from_row(row: sqlite3.Row) -> RunRecord:
         prompt_hash=str(row["prompt_hash"]),
         model_snapshot=str(row["model_snapshot"]),
         judge_snapshot=row["judge_snapshot"],
+        rubric_hash=_optional_column(row, "rubric_hash"),
         dataset_hash=str(row["dataset_hash"]),
         git_sha=row["git_sha"],
         samples=int(row["samples"]),
         schema_version=int(row["schema_version"]),
+        kind=_optional_column(row, "kind"),
         note=row["note"],
     )
 
@@ -638,8 +707,26 @@ def connect(path: Path | None = None) -> Store:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.executescript(_SCHEMA)
+    _add_missing_columns(connection)
     connection.commit()
     return Store(connection)
+
+
+# Columns added after the first version of the schema. Additive only: an
+# existing file gains the column with NULLs for old rows, which is honest -
+# those runs really did not record it - and nothing already on disk is
+# rewritten or dropped.
+_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("runs", "rubric_hash", "TEXT"),
+    ("runs", "kind", "TEXT"),
+)
+
+
+def _add_missing_columns(connection: sqlite3.Connection) -> None:
+    for table, column, column_type in _ADDED_COLUMNS:
+        existing = {str(row["name"]) for row in connection.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
 
 
 @contextmanager
