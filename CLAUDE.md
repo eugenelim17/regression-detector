@@ -113,7 +113,10 @@ prompts/               # versioned prompt YAML (prompt + pinned model snapshot)
 data/golden/           # golden dataset, JSONL, human-authored
 tests/                 # unit tests for the harness itself
 .github/workflows/     # CI: lint, types, tests, and the eval gate
-reports/               # generated run reports (HTML/JSON, gitignored)
+reports/               # generated run reports (gitignored), except
+                       # calibration.json, which is a committed record of the
+                       # measuring instruments rather than a per-run render
+data/calibration/      # human_labels.jsonl: human 1-5 scores for the judge
 ```
 
 Supporting files: `.env.example` documents required secrets (real values live

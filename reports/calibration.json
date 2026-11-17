@@ -1,0 +1,114 @@
+{
+  "generated_at": "2026-11-11T02:41:29+00:00",
+  "missing_sections": [],
+  "schema_version": 1,
+  "sections": {
+    "annotators": {
+      "consequence": "every tier-1 figure in this project rests on one annotator's judgement, and its reproducibility is unknown. The README lists this as an accepted limitation.",
+      "measured_at": "2026-11-06T17:55:57+00:00",
+      "next_step": "uv run regressor dataset add --secondary",
+      "overlap": 0,
+      "primary_cases": 120,
+      "reason": "the secondary annotation file is empty, so inter-annotator agreement has never been measured",
+      "secondary_cases": 0,
+      "secondary_without_primary": [],
+      "status": "unmeasured"
+    },
+    "judge": {
+      "human_labels": 0,
+      "judge_snapshot": "gpt-4o-2024-08-06",
+      "judged_in_run": 41,
+      "labels_under_a_different_rubric": [],
+      "matched": 0,
+      "measured_at": "2026-11-06T17:55:58+00:00",
+      "next_step": "uv run regressor label --run run_20261106T170059Z_952e60 - scores 41 judged summaries one at a time, without showing the judge's score",
+      "reason": "no human labels have been written yet",
+      "rubric_hash": null,
+      "run_id": "run_20261106T170059Z_952e60",
+      "stale_labels": [],
+      "status": "unmeasured"
+    },
+    "mde": {
+      "alpha": 0.05,
+      "measured_at": "2026-11-11T02:41:29+00:00",
+      "note": "the two tiers are reported separately and in their own units. A threshold set inside a tier's MDE cannot distinguish a real regression from the instrument.",
+      "power": 0.8,
+      "source_run_id": "run_20261111T024128Z_a443e4",
+      "status": "measured",
+      "tier1_category": {
+        "alpha": 0.05,
+        "discordant_rate": 0.21875,
+        "discordant_rate_caveat": "an assumed rate describes what this dataset could detect against an unrelated system. Two revisions of one prompt fail on mostly the same cases, which caps the real effect lower - measure the rate from two runs and pass it with --discordant-rate",
+        "discordant_rate_source": "assumed 2p(1-p): what an unrelated system would show, not what the next revision of this prompt would - measure it from two runs instead",
+        "mde_cases": 12.681448786235677,
+        "mde_pass_rate_points": 0.13209842485662163,
+        "min_flips_for_significance": 6,
+        "n": 96,
+        "note": null,
+        "observed_pass_rate": 0.875,
+        "power": 0.8,
+        "test": "exact McNemar on discordant pairs"
+      },
+      "tier2_summary": {
+        "alpha": 0.05,
+        "assumptions": "case sampling only: no measured noise floor, so judge drift is not counted",
+        "case_sd": 0.6372578449698441,
+        "case_se": 0.09839204380096056,
+        "judge_run_sd": null,
+        "mde_rubric_points": 0.2756536954926948,
+        "n": 41,
+        "note": "case sampling only: no measured noise floor, so judge drift is not counted",
+        "paired_se": 0.09839204380096056,
+        "power": 0.8,
+        "test": "paired bootstrap on the mean judged score"
+      }
+    },
+    "noise_floor": {
+      "cache_bypassed": true,
+      "cases": 96,
+      "graders": {
+        "category_match": {
+          "max": 0.875,
+          "mean": 0.8680555555555557,
+          "min": 0.8645833333333334,
+          "p5": 0.8645833333333334,
+          "p95": 0.875,
+          "repeats": 3,
+          "sd": 0.00601406530405858,
+          "span": 0.01041666666666663,
+          "unit": "ratio",
+          "values": [
+            0.875,
+            0.8645833333333334,
+            0.8645833333333334
+          ]
+        },
+        "parse_valid": {
+          "max": 1.0,
+          "mean": 1.0,
+          "min": 1.0,
+          "p5": 1.0,
+          "p95": 1.0,
+          "repeats": 3,
+          "sd": 0.0,
+          "span": 0.0,
+          "unit": "ratio",
+          "values": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "judged_cases": 41,
+      "measured_at": "2026-11-06T18:04:50+00:00",
+      "repeats": 3,
+      "run_ids": [
+        "run_20261106T180350Z_f54283",
+        "run_20261106T180410Z_aa8661",
+        "run_20261106T180432Z_8c4fa5"
+      ],
+      "status": "measured"
+    }
+  }
+}

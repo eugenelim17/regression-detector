@@ -15,6 +15,15 @@
 reports/*.html
 reports/*.json
 
+# calibration.json is the exception, because it is not a per-run render. It
+# records measured properties of the measuring instruments - judge agreement,
+# annotator agreement, the empirical noise floor, the minimum detectable
+# effect - which change only when someone deliberately re-measures them. Two of
+# those cost real money and hours of human labelling to produce, the README
+# quotes them, and a reader cannot check a claim about an instrument's
+# reliability against a file that was never committed.
+!reports/calibration.json
+
 # Python
 __pycache__/
 *.py[cod]
