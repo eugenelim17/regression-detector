@@ -697,3 +697,133 @@ def test_calibrate_mde_prefers_a_judged_baseline_over_a_newer_tier_one_run(
     section = report["sections"]["mde"]
     assert section["source_run_id"] == judged_id
     assert section["tier2_summary"]["n"] > 0
+
+
+def test_add_count_authors_several_cases_in_one_sitting(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Thirty secondary annotations must not mean typing the command thirty times.
+
+    That friction is what makes a second annotator stop at twelve, and an
+    agreement figure over twelve cases is not worth the favour asked for it.
+    """
+    data_dir = dataset_with(
+        tmp_path,
+        golden("gold_0001", expected="billing"),
+        golden("gold_0002", body="A different problem.", expected="technical"),
+        golden("gold_0003", body="A third problem.", expected="account"),
+    )
+    (data_dir / SECONDARY_FILENAME).write_text("", encoding="utf-8")
+
+    # Per case: which id, expected_category, acceptable, summary, difficulty,
+    # slices, notes, annotator_id.
+    per_case = ["gold_0001", "billing", "billing", "", "medium", "", "", "second"]
+    answers = list(per_case)
+    answers += ["gold_0002", "technical", "technical", "", "medium", "", "", "second"]
+    scripted_answers(monkeypatch, answers)
+    monkeypatch.setattr("regressor.cli.Confirm.ask", staticmethod(lambda *_a, **_k: True))
+
+    code = main(["--data-dir", str(data_dir), "dataset", "add", "--secondary", "--count", "2"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "case 1 of 2" in out
+    assert "case 2 of 2" in out
+    assert "Wrote 2 of 2 requested" in out
+    assert "calibrate annotators" in out
+    assert len(load_examples(data_dir / SECONDARY_FILENAME)) == 2
+
+
+def test_add_count_keeps_what_was_entered_when_stopped_early(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A declined preview ends the sitting; the confirmed case stays written."""
+    data_dir = dataset_with(
+        tmp_path,
+        golden("gold_0001", expected="billing"),
+        golden("gold_0002", body="A different problem.", expected="technical"),
+    )
+    (data_dir / SECONDARY_FILENAME).write_text("", encoding="utf-8")
+
+    answers = ["gold_0001", "billing", "billing", "", "medium", "", "", "second"]
+    answers += ["gold_0002", "technical", "technical", "", "medium", "", "", "second"]
+    scripted_answers(monkeypatch, answers)
+    confirmations = iter([True, False])
+    monkeypatch.setattr(
+        "regressor.cli.Confirm.ask", staticmethod(lambda *_a, **_k: next(confirmations))
+    )
+
+    code = main(["--data-dir", str(data_dir), "dataset", "add", "--secondary", "--count", "2"])
+
+    assert code == 0
+    assert "Wrote 1 of 2 requested" in capsys.readouterr().out
+    assert len(load_examples(data_dir / SECONDARY_FILENAME)) == 1
+
+
+def test_calibrate_judge_reports_an_interval_beside_the_coefficient(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bare kappa at these sample sizes cannot support the usual decision."""
+    _, db, _ = judged_fixture(tmp_path, score=5)
+    scripted_answers(monkeypatch, ["tester", "4", ""])
+    main(
+        [
+            "--data-dir",
+            str(tmp_path / "data"),
+            "label",
+            "--db",
+            str(db),
+            "--calibration-dir",
+            str(tmp_path / "calibration"),
+        ]
+    )
+    capsys.readouterr()
+
+    code = main(
+        calibrate_argv(
+            tmp_path,
+            "judge",
+            "--db",
+            str(db),
+            "--calibration-dir",
+            str(tmp_path / "calibration"),
+        )
+    )
+
+    assert code == 0
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    agreement = report["sections"]["judge"]["agreement"]
+    assert "kappa_ci" in agreement
+    assert agreement["kappa_ci"]["decision_point"] == 0.60
+    # One item cannot settle anything, and the payload must say so rather than
+    # presenting a point estimate as a verdict.
+    assert agreement["kappa_ci"]["spans_decision_point"] is True
+
+
+def test_calibrate_annotators_reports_an_interval_too(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary = [
+        golden("gold_0001", expected="billing"),
+        golden("gold_0002", body="Second problem.", expected="technical"),
+        golden("gold_0003", body="Third problem.", expected="account"),
+        golden("gold_0004", body="Fourth problem.", expected="general"),
+    ]
+    dataset_with(tmp_path, *primary)
+    secondary = [
+        golden("gold_0001", expected="billing"),
+        golden("gold_0002", body="Second problem.", expected="technical"),
+        golden("gold_0003", body="Third problem.", expected="general"),
+        golden("gold_0004", body="Fourth problem.", expected="general"),
+    ]
+    (tmp_path / "data" / SECONDARY_FILENAME).write_text(
+        "".join(f"{e.to_json_line()}\n" for e in secondary), encoding="utf-8"
+    )
+
+    code = main(calibrate_argv(tmp_path, "annotators"))
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "interval" in out
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    assert report["sections"]["annotators"]["agreement"]["kappa_ci"] is not None

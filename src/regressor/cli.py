@@ -818,6 +818,43 @@ def _print_sections(report: dict[str, Any], highlight: str) -> None:
     console.print(table)
 
 
+def _print_interval(interval: dict[str, Any] | None) -> None:
+    """The interval, and whether this sample can settle the usual decision.
+
+    Printed immediately under the coefficient because the two are one fact. A
+    kappa whose interval straddles the conventional bar has not told you which
+    side of it you are on, and acting on the point estimate there - relabelling
+    a whole subset, say - spends hours on the outcome of a coin flip.
+    """
+    if interval is None or interval.get("low") is None:
+        if interval is not None and interval.get("note"):
+            console.print(f"  [yellow]{interval['note']}[/yellow]")
+        return
+
+    low, high = interval["low"], interval["high"]
+    console.print(
+        f"  {interval['confidence']:.0%} interval: [bold]{low:.3f} to {high:.3f}[/bold] "
+        f"[dim]({interval['resamples']:,} bootstrap resamples of the items)[/dim]"
+    )
+    point = interval["decision_point"]
+    if interval["spans_decision_point"]:
+        console.print(
+            f"  [yellow]This interval straddles {point:.2f}, so {interval['n']} item(s) "
+            f"cannot settle whether the agreement clears the conventional bar. Read the "
+            f"confusion matrix for the shape of the disagreement, and treat a rubric "
+            f"rewrite as a judgement call rather than something the number decided.[/yellow]"
+        )
+    elif low > point:
+        console.print(f"  [green]The whole interval is above {point:.2f}.[/green]")
+    else:
+        console.print(
+            f"  [red]The whole interval is below {point:.2f}, so the disagreement is "
+            f"real rather than a small-sample artifact.[/red]"
+        )
+    if interval.get("note"):
+        console.print(f"  [yellow]{interval['note']}[/yellow]")
+
+
 def _print_kappa(
     payload: dict[str, Any],
     *,
@@ -835,6 +872,7 @@ def _print_kappa(
             f"  kappa ({payload['weighting']}): [bold]{kappa:.3f}[/bold] "
             f"- {payload['interpretation']} [dim]({payload['interpretation_scale']})[/dim]"
         )
+    _print_interval(payload.get("kappa_ci"))
     console.print(
         f"  raw agreement: {payload['raw_agreement'] * 100:.1f}% of {payload['n']} item(s)"
     )
@@ -1393,6 +1431,15 @@ def _add_dataset_commands(
         default=None,
         help="pre-fill annotator_id",
     )
+    add_parser.add_argument(
+        "--count",
+        type=int,
+        default=1,
+        help=(
+            "author this many cases in one sitting (default: 1). Stops early on a "
+            "declined preview, on Ctrl-C, or when nothing is left to annotate"
+        ),
+    )
 
 
 def _add_run_command(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -1626,13 +1673,47 @@ def _print_status() -> None:
     )
 
 
+def _add_repeatedly(args: argparse.Namespace) -> int:
+    """Author `--count` cases in one sitting.
+
+    Thirty secondary annotations used to mean typing the command thirty times,
+    which is the kind of friction that makes a second annotator stop at twelve -
+    and an agreement figure over twelve cases is not worth the favour asked.
+
+    Each case is written as it is confirmed, so stopping early keeps everything
+    already entered. A declined preview ends the sitting rather than skipping to
+    the next case: it usually means the annotator wants to stop, and anyone who
+    only wanted to discard one case can simply run the command again.
+    """
+    count = max(1, args.count)
+    written = 0
+    for position in range(1, count + 1):
+        if count > 1:
+            console.print(f"\n[dim]case {position} of {count} this sitting[/dim]")
+        code = (
+            _add_secondary(args.data_dir, args.annotator)
+            if args.secondary
+            else _add_primary(args.data_dir, args.annotator)
+        )
+        if code != 0:
+            break
+        written += 1
+
+    if count > 1:
+        console.print(f"\n[bold]Wrote {written} of {count} requested.[/bold]")
+        if args.secondary and written:
+            console.print(
+                "[dim]Next: regressor calibrate annotators - measures how often the two "
+                "annotators agree, which is the ceiling on every tier-1 number.[/dim]"
+            )
+    return 0 if written else 1
+
+
 def _dispatch_dataset(args: argparse.Namespace) -> int:
     if args.dataset_command == "validate":
         return _validate(args.data_dir, include_secondary=args.secondary)
     if args.dataset_command == "add":
-        if args.secondary:
-            return _add_secondary(args.data_dir, args.annotator)
-        return _add_primary(args.data_dir, args.annotator)
+        return _add_repeatedly(args)
     console.print("[red]Pick a dataset command: validate or add.[/red]")
     return 2
 

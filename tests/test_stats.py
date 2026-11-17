@@ -9,6 +9,7 @@ module in the project where a wrong number would look most authoritative.
 import pytest
 
 from regressor.stats import (
+    bootstrap_kappa_interval,
     bootstrap_se_of_mean,
     cohen_kappa,
     independence_discordant_rate,
@@ -415,3 +416,109 @@ def test_one_judged_case_with_a_noise_floor_still_reports_the_judge_component() 
     assert result.case_se is None
     assert result.effect_points is not None
     assert "judge noise only" in result.correlation_assumption
+
+
+# --- bootstrap interval for kappa -------------------------------------------
+
+
+def test_the_interval_brackets_the_point_estimate() -> None:
+    human = [5, 4, 5, 3, 4, 5, 5, 4, 3, 5, 4, 5, 4, 4, 5, 3, 5, 4, 5, 5]
+    judge = [5, 5, 5, 3, 4, 4, 5, 4, 4, 5, 3, 5, 4, 5, 5, 3, 4, 4, 5, 5]
+
+    interval = bootstrap_kappa_interval(human, judge, SCORES, weighting="quadratic")
+
+    assert interval.point is not None
+    assert interval.low is not None
+    assert interval.high is not None
+    assert interval.low <= interval.point <= interval.high
+    assert interval.n == 20
+
+
+def test_a_small_sample_gives_a_wide_interval() -> None:
+    """Which is the whole reason to report it at these sample sizes."""
+    human = [5, 4, 5, 3, 4, 5, 5, 4]
+    judge = [5, 5, 5, 3, 4, 4, 5, 4]
+    small = bootstrap_kappa_interval(human, judge, SCORES, weighting="quadratic")
+    large = bootstrap_kappa_interval(human * 12, judge * 12, SCORES, weighting="quadratic")
+
+    assert small.low is not None
+    assert small.high is not None
+    assert large.low is not None
+    assert large.high is not None
+    assert (small.high - small.low) > (large.high - large.low)
+
+
+def test_a_point_estimate_above_the_bar_can_still_be_unsettled() -> None:
+    """The case that matters: kappa 0.75 whose interval runs from 0.41 to 0.94.
+
+    Twenty items with mostly-agreeing ordinal scores - the realistic shape of
+    judge calibration data - put the point estimate comfortably above the
+    conventional 0.6 while the interval straddles it. Acting on the point
+    estimate here would be acting on a coin flip.
+    """
+    human = [5, 5, 4, 5, 4, 3, 5, 4, 5, 5, 4, 4, 5, 3, 5, 4, 5, 5, 4, 5]
+    judge = [5, 4, 4, 5, 5, 3, 5, 4, 5, 5, 5, 4, 5, 4, 5, 4, 5, 5, 4, 5]
+
+    interval = bootstrap_kappa_interval(human, judge, SCORES, weighting="quadratic")
+
+    assert interval.point is not None
+    assert interval.point > 0.6
+    assert interval.spans(0.6) is True
+
+
+def test_a_decisively_good_sample_does_not_straddle_the_bar() -> None:
+    perfect = bootstrap_kappa_interval([1, 2, 3, 4, 5] * 8, [1, 2, 3, 4, 5] * 8, SCORES)
+    assert perfect.spans(0.6) is False
+    assert perfect.low is not None
+    assert perfect.low > 0.6
+
+
+def test_a_decisively_bad_sample_lands_wholly_below_the_bar() -> None:
+    """Which is a real answer: the disagreement is not a small-sample artifact."""
+    interval = bootstrap_kappa_interval(
+        [5, 4, 3, 5, 4, 3, 5, 4], [4, 3, 5, 4, 5, 3, 4, 5], SCORES, weighting="quadratic"
+    )
+
+    assert interval.high is not None
+    assert interval.high < 0.6
+    assert interval.spans(0.6) is False
+
+
+def test_concentrated_ratings_report_their_undefined_resamples() -> None:
+    """Resampling a near-constant sample draws all-one-category sets.
+
+    Kappa does not exist for those, and the share of them is itself the
+    finding: it says the coefficient is not stable enough to read as a number.
+    """
+    human = [5] * 18 + [4]
+    judge = [5] * 18 + [4]
+
+    interval = bootstrap_kappa_interval(human, judge, SCORES, weighting="quadratic", resamples=500)
+
+    assert interval.undefined_fraction > 0
+    assert interval.note is not None
+
+
+def test_an_entirely_constant_sample_has_no_interval_at_all() -> None:
+    interval = bootstrap_kappa_interval([5] * 10, [5] * 10, SCORES, weighting="quadratic")
+
+    assert interval.point is None
+    assert interval.low is None
+    assert interval.note is not None
+    assert "single category" in interval.note or "concentrated" in interval.note
+    # An absent interval must not read as "settled".
+    assert interval.spans(0.6) is True
+
+
+def test_the_interval_is_seeded() -> None:
+    human = [5, 4, 3, 5, 4, 3, 5, 4]
+    judge = [4, 3, 5, 4, 5, 3, 4, 5]
+    first = bootstrap_kappa_interval(human, judge, SCORES, seed=3)
+    second = bootstrap_kappa_interval(human, judge, SCORES, seed=3)
+    assert (first.low, first.high) == (second.low, second.high)
+
+
+def test_one_item_cannot_be_resampled() -> None:
+    interval = bootstrap_kappa_interval([4], [5], SCORES, weighting="quadratic")
+    assert interval.low is None
+    assert interval.note == "too few items to resample"

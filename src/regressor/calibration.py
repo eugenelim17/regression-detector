@@ -53,9 +53,11 @@ from regressor.stats import (
     ALPHA,
     POWER,
     BootstrapMde,
+    KappaInterval,
     KappaResult,
     McNemarMde,
     RepeatSummary,
+    bootstrap_kappa_interval,
     cohen_kappa,
     mde_mcnemar,
     mde_paired_bootstrap,
@@ -84,6 +86,12 @@ MIN_REPEATS = 2
 REPEATS_FOR_A_CREDIBLE_SD = 3
 
 SCORE_CATEGORIES: tuple[int, ...] = tuple(range(MIN_SCORE, MAX_SCORE + 1))
+
+# The conventional bar for "this grader is usable". Treated as a point to
+# report the interval against, never as an automatic decision: whether a
+# sample can even distinguish being above it from being below it is the
+# first thing worth knowing, and at these sample sizes it often cannot.
+DECISION_KAPPA = 0.60
 
 
 class CalibrationError(ValueError):
@@ -272,10 +280,25 @@ def pending_for_labelling(
 # --- section: the judge -----------------------------------------------------
 
 
-def _kappa_payload(result: KappaResult) -> dict[str, Any]:
+def _interval_payload(interval: KappaInterval) -> dict[str, Any]:
+    return {
+        "n": interval.n,
+        "low": interval.low,
+        "high": interval.high,
+        "confidence": interval.confidence,
+        "resamples": interval.resamples,
+        "undefined_resample_fraction": interval.undefined_fraction,
+        "spans_decision_point": interval.spans(DECISION_KAPPA),
+        "decision_point": DECISION_KAPPA,
+        "note": interval.note,
+    }
+
+
+def _kappa_payload(result: KappaResult, interval: KappaInterval | None = None) -> dict[str, Any]:
     return {
         "n": result.n,
         "kappa": result.kappa,
+        "kappa_ci": _interval_payload(interval) if interval is not None else None,
         "weighting": result.weighting,
         "interpretation": result.interpretation,
         "interpretation_scale": "Landis & Koch (1977) convention, not a decision threshold",
@@ -357,12 +380,13 @@ def judge_section(
     human = [pair[0] for pair in matched]
     judge = [pair[1] for pair in matched]
     result = cohen_kappa(human, judge, SCORE_CATEGORIES, weighting="quadratic")
+    interval = bootstrap_kappa_interval(human, judge, SCORE_CATEGORIES, weighting="quadratic")
 
     differences = [pair[1] - pair[0] for pair in matched]
     base.update(
         {
             "status": STATUS_MEASURED,
-            "agreement": _kappa_payload(result),
+            "agreement": _kappa_payload(result, interval),
             "mean_judge_minus_human": sum(differences) / len(differences),
             "judge_higher": sum(1 for value in differences if value > 0),
             "judge_lower": sum(1 for value in differences if value < 0),
@@ -431,13 +455,13 @@ def annotator_section(
         )
         return base
 
-    result = cohen_kappa(
-        [pair[0] for pair in pairs],
-        [pair[1] for pair in pairs],
-        CATEGORIES,
-        weighting="unweighted",
+    primary_labels = [pair[0] for pair in pairs]
+    secondary_labels = [pair[1] for pair in pairs]
+    result = cohen_kappa(primary_labels, secondary_labels, CATEGORIES, weighting="unweighted")
+    interval = bootstrap_kappa_interval(
+        primary_labels, secondary_labels, CATEGORIES, weighting="unweighted"
     )
-    base.update({"status": STATUS_MEASURED, "agreement": _kappa_payload(result)})
+    base.update({"status": STATUS_MEASURED, "agreement": _kappa_payload(result, interval)})
     return base
 
 

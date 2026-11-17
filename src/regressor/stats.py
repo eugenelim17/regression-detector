@@ -40,6 +40,10 @@ POWER = 0.80
 # A sample standard deviation needs two observations to exist at all.
 MIN_SAMPLE_FOR_SD = 2
 
+# Above this share of undefined bootstrap draws, the coefficient is not worth
+# reading as a number and the raw agreement plus confusion matrix are.
+UNSTABLE_UNDEFINED_FRACTION = 0.10
+
 # Landis & Koch (1977). A convention for talking about a coefficient, not a
 # threshold for a decision - which is why nothing here compares against it
 # except to produce a word for a human to read.
@@ -203,6 +207,129 @@ def cohen_kappa(
         observed_disagreement=observed_disagreement,
         expected_disagreement=expected_disagreement,
         undefined_reason=reason,
+    )
+
+
+@dataclass(frozen=True)
+class KappaInterval:
+    """A bootstrap confidence interval for a kappa coefficient.
+
+    A point estimate alone cannot support a go/no-go decision at the sample
+    sizes this project works with. Forty-odd items whose scores cluster on two
+    adjacent values leave little disagreement for the coefficient to explain,
+    so the estimate is both small and jumpy: 0.55 and 0.70 from such a sample
+    are not meaningfully different, and a rule like "revise the rubric below
+    0.6" applied to the point estimate is closer to a coin flip than a
+    judgement.
+
+    `undefined_fraction` is reported rather than hidden. Resampling a
+    concentrated sample sometimes draws items that are all one category, where
+    kappa does not exist; those draws are excluded from the percentiles, and a
+    large fraction of them is itself the finding - it says the sample is too
+    concentrated for the coefficient to be stable at all.
+    """
+
+    n: int
+    point: float | None
+    low: float | None
+    high: float | None
+    confidence: float
+    resamples: int
+    undefined_fraction: float
+    note: str | None = None
+
+    def spans(self, threshold: float) -> bool:
+        """Whether the interval straddles a decision point, making it unsettled."""
+        if self.low is None or self.high is None:
+            return True
+        return self.low <= threshold <= self.high
+
+
+def bootstrap_kappa_interval(
+    first: Sequence[object],
+    second: Sequence[object],
+    categories: Sequence[object],
+    *,
+    weighting: Weighting = "unweighted",
+    resamples: int = 2000,
+    confidence: float = 0.95,
+    seed: int = 0,
+) -> KappaInterval:
+    """Percentile bootstrap interval for Cohen's kappa, resampling the items.
+
+    Items are resampled as pairs, which is the unit that was actually sampled:
+    the labeller and the judge both scored the same summaries, so a draw must
+    keep those two scores together or it would estimate the variance of two
+    unrelated raters.
+
+    Seeded, because an interval that moves every time it is recomputed is not
+    a reportable figure.
+    """
+    paired = list(zip(first, second, strict=True))
+    point = cohen_kappa(first, second, categories, weighting=weighting).kappa
+
+    if len(paired) < MIN_SAMPLE_FOR_SD:
+        return KappaInterval(
+            n=len(paired),
+            point=point,
+            low=None,
+            high=None,
+            confidence=confidence,
+            resamples=0,
+            undefined_fraction=0.0,
+            note="too few items to resample",
+        )
+
+    generator = np.random.default_rng(seed)
+    indices = generator.integers(0, len(paired), size=(resamples, len(paired)))
+    estimates: list[float] = []
+    undefined = 0
+    for draw in indices:
+        sample = [paired[position] for position in draw]
+        result = cohen_kappa(
+            [pair[0] for pair in sample],
+            [pair[1] for pair in sample],
+            categories,
+            weighting=weighting,
+        )
+        if result.kappa is None:
+            undefined += 1
+        else:
+            estimates.append(result.kappa)
+
+    undefined_fraction = undefined / resamples
+    if not estimates:
+        return KappaInterval(
+            n=len(paired),
+            point=point,
+            low=None,
+            high=None,
+            confidence=confidence,
+            resamples=resamples,
+            undefined_fraction=undefined_fraction,
+            note=(
+                "every resample was too concentrated for kappa to exist, so no interval "
+                "can be given - the ratings are effectively a single category"
+            ),
+        )
+
+    tail = (1.0 - confidence) / 2.0
+    note: str | None = None
+    if undefined_fraction > UNSTABLE_UNDEFINED_FRACTION:
+        note = (
+            f"{undefined_fraction:.0%} of resamples had no defined kappa, so the ratings "
+            f"are concentrated enough that the coefficient is unstable; read the raw "
+            f"agreement and the confusion matrix rather than the coefficient"
+        )
+    return KappaInterval(
+        n=len(paired),
+        point=point,
+        low=nearest_rank_percentile(estimates, tail),
+        high=nearest_rank_percentile(estimates, 1.0 - tail),
+        confidence=confidence,
+        resamples=resamples,
+        undefined_fraction=undefined_fraction,
+        note=note,
     )
 
 
