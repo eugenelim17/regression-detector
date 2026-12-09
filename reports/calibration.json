@@ -1,36 +1,158 @@
 {
-  "generated_at": "2026-11-11T02:41:29+00:00",
+  "generated_at": "2026-12-09T16:30:36+00:00",
   "missing_sections": [],
   "schema_version": 1,
   "sections": {
     "annotators": {
-      "consequence": "every tier-1 figure in this project rests on one annotator's judgement, and its reproducibility is unknown. The README lists this as an accepted limitation.",
-      "measured_at": "2026-11-06T17:55:57+00:00",
-      "next_step": "uv run regressor dataset add --secondary",
-      "overlap": 0,
+      "agreement": {
+        "categories": [
+          "billing",
+          "technical",
+          "account",
+          "general"
+        ],
+        "confusion": [
+          [
+            18,
+            0,
+            0,
+            3
+          ],
+          [
+            1,
+            4,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            1,
+            3
+          ]
+        ],
+        "expected_disagreement": 0.5077777777777777,
+        "interpretation": "substantial",
+        "interpretation_scale": "Landis & Koch (1977) convention, not a decision threshold",
+        "kappa": 0.6717724288840261,
+        "kappa_ci": {
+          "confidence": 0.95,
+          "decision_point": 0.6,
+          "high": 0.8928571428571429,
+          "low": 0.3939393939393939,
+          "n": 30,
+          "note": null,
+          "resamples": 2000,
+          "spans_decision_point": true,
+          "undefined_resample_fraction": 0.0
+        },
+        "n": 30,
+        "observed_disagreement": 0.16666666666666669,
+        "raw_agreement": 0.8333333333333334,
+        "undefined_reason": null,
+        "weighting": "unweighted",
+        "within_one_point": null
+      },
+      "measured_at": "2026-12-07T02:11:32+00:00",
+      "overlap": 30,
       "primary_cases": 120,
-      "reason": "the secondary annotation file is empty, so inter-annotator agreement has never been measured",
-      "secondary_cases": 0,
+      "secondary_cases": 30,
       "secondary_without_primary": [],
-      "status": "unmeasured"
+      "status": "measured"
     },
     "judge": {
-      "human_labels": 0,
+      "agreement": {
+        "categories": [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5"
+        ],
+        "confusion": [
+          [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            2,
+            0
+          ],
+          [
+            0,
+            0,
+            2,
+            10,
+            3
+          ],
+          [
+            0,
+            0,
+            1,
+            2,
+            21
+          ]
+        ],
+        "expected_disagreement": 0.046438132064247475,
+        "interpretation": "moderate",
+        "interpretation_scale": "Landis & Koch (1977) convention, not a decision threshold",
+        "kappa": 0.5732586068855084,
+        "kappa_ci": {
+          "confidence": 0.95,
+          "decision_point": 0.6,
+          "high": 0.7843726521412472,
+          "low": 0.32554112554112535,
+          "n": 41,
+          "note": null,
+          "resamples": 2000,
+          "spans_decision_point": true,
+          "undefined_resample_fraction": 0.0
+        },
+        "n": 41,
+        "observed_disagreement": 0.019817073170731708,
+        "raw_agreement": 0.7560975609756098,
+        "undefined_reason": null,
+        "weighting": "quadratic",
+        "within_one_point": 0.975609756097561
+      },
+      "exact": 31,
+      "human_labels": 41,
+      "judge_higher": 5,
+      "judge_lower": 5,
       "judge_snapshot": "gpt-4o-2024-08-06",
       "judged_in_run": 41,
       "labels_under_a_different_rubric": [],
-      "matched": 0,
-      "measured_at": "2026-11-06T17:55:58+00:00",
-      "next_step": "uv run regressor label --run run_20261106T170059Z_952e60 - scores 41 judged summaries one at a time, without showing the judge's score",
-      "reason": "no human labels have been written yet",
-      "rubric_hash": null,
-      "run_id": "run_20261106T170059Z_952e60",
+      "matched": 41,
+      "mean_judge_minus_human": -0.024390243902439025,
+      "measured_at": "2026-12-09T16:30:36+00:00",
+      "note": "a consistent sign in mean_judge_minus_human is a rubric problem - the judge reads the scale differently from the labeller - while a symmetric scatter is noise. The two have different fixes and the coefficient alone cannot tell them apart, which is why the confusion matrix is recorded.",
+      "rubric_hash": "9f1414d2916609cd97f1ce3d540d536b1815bb57d69604e1065e64f078b77cd8",
+      "run_id": "run_20261111T024128Z_a443e4",
       "stale_labels": [],
-      "status": "unmeasured"
+      "status": "measured"
     },
     "mde": {
       "alpha": 0.05,
-      "measured_at": "2026-11-11T02:41:29+00:00",
+      "measured_at": "2026-12-09T16:08:47+00:00",
       "note": "the two tiers are reported separately and in their own units. A threshold set inside a tier's MDE cannot distinguish a real regression from the instrument.",
       "power": 0.8,
       "source_run_id": "run_20261111T024128Z_a443e4",
@@ -51,14 +173,14 @@
       },
       "tier2_summary": {
         "alpha": 0.05,
-        "assumptions": "case sampling only: no measured noise floor, so judge drift is not counted",
+        "assumptions": "case sampling and judge noise added in quadrature, and the paired design's cancellation of case variance ignored - both choices make the MDE larger rather than smaller",
         "case_sd": 0.6372578449698441,
         "case_se": 0.09839204380096056,
-        "judge_run_sd": null,
-        "mde_rubric_points": 0.2756536954926948,
+        "judge_run_sd": 0.03778520337763297,
+        "mde_rubric_points": 0.3136829450483333,
         "n": 41,
-        "note": "case sampling only: no measured noise floor, so judge drift is not counted",
-        "paired_se": 0.09839204380096056,
+        "note": null,
+        "paired_se": 0.11196623362383996,
         "power": 0.8,
         "test": "paired bootstrap on the mean judged score"
       }
@@ -69,17 +191,24 @@
       "graders": {
         "category_match": {
           "max": 0.875,
-          "mean": 0.8680555555555557,
-          "min": 0.8645833333333334,
-          "p5": 0.8645833333333334,
+          "mean": 0.86875,
+          "min": 0.8541666666666666,
+          "p5": 0.8541666666666666,
           "p95": 0.875,
-          "repeats": 3,
-          "sd": 0.00601406530405858,
-          "span": 0.01041666666666663,
+          "repeats": 10,
+          "sd": 0.007283394778959384,
+          "span": 0.02083333333333337,
           "unit": "ratio",
           "values": [
             0.875,
+            0.875,
             0.8645833333333334,
+            0.8645833333333334,
+            0.875,
+            0.875,
+            0.8541666666666666,
+            0.8645833333333334,
+            0.875,
             0.8645833333333334
           ]
         },
@@ -89,24 +218,61 @@
           "min": 1.0,
           "p5": 1.0,
           "p95": 1.0,
-          "repeats": 3,
+          "repeats": 10,
           "sd": 0.0,
           "span": 0.0,
           "unit": "ratio",
           "values": [
             1.0,
             1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
             1.0
+          ]
+        },
+        "summary_quality": {
+          "max": 4.560975609756097,
+          "mean": 4.507317073170732,
+          "min": 4.439024390243903,
+          "p5": 4.439024390243903,
+          "p95": 4.560975609756097,
+          "repeats": 10,
+          "sd": 0.03778520337763297,
+          "span": 0.12195121951219434,
+          "unit": "points_1_5",
+          "values": [
+            4.560975609756097,
+            4.463414634146342,
+            4.512195121951219,
+            4.536585365853658,
+            4.536585365853658,
+            4.487804878048781,
+            4.439024390243903,
+            4.512195121951219,
+            4.536585365853658,
+            4.487804878048781
           ]
         }
       },
       "judged_cases": 41,
-      "measured_at": "2026-11-06T18:04:50+00:00",
-      "repeats": 3,
+      "measured_at": "2026-12-09T16:04:23+00:00",
+      "repeats": 10,
       "run_ids": [
-        "run_20261106T180350Z_f54283",
-        "run_20261106T180410Z_aa8661",
-        "run_20261106T180432Z_8c4fa5"
+        "run_20261209T160035Z_a2da80",
+        "run_20261209T160101Z_265c39",
+        "run_20261209T160124Z_8e72cb",
+        "run_20261209T160147Z_faeb93",
+        "run_20261209T160209Z_b53dce",
+        "run_20261209T160233Z_3ea960",
+        "run_20261209T160255Z_d8514a",
+        "run_20261209T160316Z_62a5af",
+        "run_20261209T160339Z_a424f6",
+        "run_20261209T160402Z_7bc3cb"
       ],
       "status": "measured"
     }

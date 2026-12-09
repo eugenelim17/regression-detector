@@ -101,6 +101,7 @@ from regressor.runner import (
 from regressor.stats import ALPHA, POWER
 from regressor.store import (
     DEFAULT_DB_RELPATH,
+    KIND_EVAL,
     GraderAggregate,
     RunRecord,
     Store,
@@ -767,11 +768,23 @@ def _resolve_run(
     so its aggregates describe a different evaluation and calibrating against
     them would attribute the sample change to the instrument.
 
-    `prefer_judged` takes a judged run when one exists and falls back to any
-    completed run otherwise. The MDE wants that: a noise-floor repeat run with
-    `--no-judge` is often the most recent run on disk, and defaulting to it
-    would report "tier 2 has no sensitivity" when a judged baseline is sitting
-    right behind it.
+    Only `kind = 'eval'` runs qualify, for the same reason
+    `Store.latest_complete_run` requires it, and the failure here is worse. A
+    noise-floor repeat is a deliberate duplicate, so which repeat happens to be
+    newest is itself a draw from the noise the floor just measured: the MDE's
+    baseline would move with nothing changed. Worse, `calibrate judge` and
+    `label` would read summaries no eval run produced, and every human label
+    whose fingerprint no longer matched would be dropped as stale - discarding
+    hours of irreplaceable human work to a default nobody chose. Measured on
+    this repository: 16 of 41 labels.
+
+    A legacy row whose kind is NULL is excluded too, exactly as the store
+    excludes it - some of those rows were calibration repeats, and assuming
+    otherwise readmits what the column exists to keep out.
+
+    `prefer_judged` falls back to an unjudged eval run when no judged one
+    exists, so a tier-1-only baseline reports "tier 2 has no sensitivity"
+    rather than refusing to compute a tier-1 MDE at all.
     """
     if run_id is not None:
         record = store.fetch_run(run_id)
@@ -782,21 +795,33 @@ def _resolve_run(
                 f"run {run_id} is {record.status}, not complete: a partial run graded a "
                 f"different subset of cases and is not a calibration baseline"
             )
+        if record.kind != KIND_EVAL:
+            # Named explicitly, so it is honoured - but a number derived from one
+            # repeat of an instrument describes that repeat, not the feature.
+            console.print(
+                f"[yellow]Run {run_id} is kind={record.kind or 'unknown'}, not an eval run. "
+                f"Calibration repeats are deliberate duplicates, so anything derived from "
+                f"this one is a single draw from the instrument's own noise.[/yellow]"
+            )
         return record
 
-    completed = [
-        record for record in store.list_runs(limit=100) if record.status == STATUS_COMPLETE
+    usable = [
+        record
+        for record in store.list_runs(limit=100)
+        if record.status == STATUS_COMPLETE and record.kind == KIND_EVAL
     ]
-    for record in completed:
+    for record in usable:
         if (judged or prefer_judged) and record.judge_snapshot is None:
             continue
         return record
-    if prefer_judged and completed:
-        return completed[0]
+    if prefer_judged and usable:
+        return usable[0]
     raise CalibrationError(
-        "no completed judged run is recorded yet - run `regressor run --prompt <id>` first"
+        "no completed judged eval run is recorded yet - run `regressor run --prompt <id>` "
+        "first. Noise-floor repeats do not qualify: they are recorded as "
+        "kind='calibration' because a deliberate duplicate of a baseline is not one"
         if judged
-        else "no completed run is recorded yet - run `regressor run --prompt <id>` first"
+        else "no completed eval run is recorded yet - run `regressor run --prompt <id>` first"
     )
 
 

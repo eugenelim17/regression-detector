@@ -6,6 +6,7 @@ touches the real `data/golden/` files.
 
 import asyncio
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,7 @@ from regressor.dataset import (
 )
 from regressor.judge import JudgeConfig
 from regressor.runner import RunnerConfig, run_eval
-from regressor.store import open_store
+from regressor.store import KIND_CALIBRATION, open_store
 from tests.factories import MODEL, UNPRICED_MODEL, golden, prompt_config
 from tests.stubs import StubProvider, classification, verdict
 
@@ -697,6 +698,99 @@ def test_calibrate_mde_prefers_a_judged_baseline_over_a_newer_tier_one_run(
     section = report["sections"]["mde"]
     assert section["source_run_id"] == judged_id
     assert section["tier2_summary"]["n"] > 0
+
+
+async def calibration_repeat_in(db: Path, data_dir: Path, *, summary: str, score: int) -> str:
+    """Record one judged `kind=calibration` repeat, newer than anything else."""
+    provider = StubProvider(
+        feature=[classification(category="billing", summary=summary)],
+        judge=[verdict(score=score, reason="repeat")],
+    )
+    with open_store(db) as store:
+        result = await run_eval(
+            load_examples(data_dir / DATASET_FILENAME),
+            prompt_config(),
+            store=store,
+            settings=RunnerConfig(judge=JudgeConfig(), use_cache=False, kind=KIND_CALIBRATION),
+            client=provider.client,
+        )
+    # Force it to be unambiguously the newest row. `list_runs` orders by
+    # started_at and only falls back to the random run_id suffix to break a
+    # tie, and two runs in one test land in the same second - so without this
+    # the test would pass or fail on a coin flip rather than on the behaviour.
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "UPDATE runs SET started_at = ? WHERE run_id = ?",
+            ("2099-01-01T00:00:00+00:00", result.run_id),
+        )
+    return result.run_id
+
+
+def test_calibrate_mde_ignores_a_newer_calibration_repeat(tmp_path: Path) -> None:
+    """A noise-floor repeat must never become the MDE's baseline.
+
+    Which repeat is newest is a draw from the very noise the floor measured, so
+    sourcing the baseline from one makes the MDE move with nothing changed.
+    """
+    data_dir, db, judged_id = judged_fixture(tmp_path)
+    repeat_id = asyncio.run(
+        calibration_repeat_in(db, data_dir, summary="A repeat's answer.", score=2)
+    )
+    assert repeat_id != judged_id
+
+    code = main(calibrate_argv(tmp_path, "mde", "--db", str(db)))
+
+    assert code == 0
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    assert report["sections"]["mde"]["source_run_id"] == judged_id
+
+
+def test_calibrate_judge_keeps_its_labels_when_a_calibration_repeat_lands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Human labels must survive a later noise-floor run.
+
+    Labels are fingerprinted against the exact summary they were written for.
+    If `calibrate judge` resolved to a calibration repeat, every label written
+    against the eval baseline would be dropped as stale and the coefficient
+    recomputed on whatever happened to survive - silently discarding hours of
+    irreplaceable human work. On this repository that was 16 of 41 labels.
+    """
+    data_dir, db, judged_id = judged_fixture(tmp_path, score=5)
+    scripted_answers(monkeypatch, ["tester", "3", ""])
+    main(
+        [
+            "--data-dir",
+            str(tmp_path / "data"),
+            "label",
+            "--db",
+            str(db),
+            "--calibration-dir",
+            str(tmp_path / "calibration"),
+        ]
+    )
+    capsys.readouterr()
+
+    # A judged noise-floor repeat, newer and with different summary text.
+    asyncio.run(calibration_repeat_in(db, data_dir, summary="Different wording entirely.", score=1))
+
+    code = main(
+        calibrate_argv(
+            tmp_path,
+            "judge",
+            "--db",
+            str(db),
+            "--calibration-dir",
+            str(tmp_path / "calibration"),
+        )
+    )
+
+    assert code == 0
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    section = report["sections"]["judge"]
+    assert section["run_id"] == judged_id
+    assert section["matched"] == 1
+    assert section["stale_labels"] == []
 
 
 def test_add_count_authors_several_cases_in_one_sitting(
