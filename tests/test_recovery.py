@@ -123,13 +123,13 @@ def test_the_category_test_recovers_a_planted_effect_exactly() -> None:
 def test_the_category_test_does_not_cry_wolf_under_the_null() -> None:
     """Size under the null, with the discordant rate the MDE assumes.
 
-    The exact test is conservative on discrete data, so the measured 3.2% sits
+    The exact test is conservative on discrete data, so the measured 3.5% sits
     below the nominal 5% rather than at it. What would fail this is a test
     whose real size is 20% - which is what using the chi-square approximation
     at these counts would produce.
     """
     rate = simulate_null(ASSUMED_DISCORDANT, sims=800, seed=0)
-    assert rate == pytest.approx(0.032, abs=0.02)
+    assert rate == pytest.approx(0.035, abs=0.02)
     assert rate <= ALPHA + 0.02
 
 
@@ -153,14 +153,14 @@ def test_power_at_the_stated_mde_is_close_to_the_target() -> None:
 
     Nothing until now checked that. `mde_mcnemar` says 13.2 points is the
     smallest drop detectable at 80% power on 96 cases; planting exactly that
-    drop and running the real test detects it 75.8% of the time.
+    drop and running the real test detects it 77.3% of the time.
 
     The shortfall is expected and worth recording rather than hiding: the
     formula solves a normal-approximation relation, while the test it is
     quoted alongside is the exact binomial, which is conservative on discrete
     data. The stated MDE is therefore mildly optimistic - a change exactly at
-    it is caught about three times in four, not four times in five. A larger
-    error could not hide here, because half the MDE comes back at 20%.
+    it is caught 77% of the time rather than 80%. A larger error could not hide
+    here, because half the MDE comes back at 23%.
     """
     mde = mde_mcnemar(CASES, pass_rate=BASELINE_PASS_RATE, discordant_rate=ASSUMED_DISCORDANT)
     assert mde.effect_pass_rate_points is not None
@@ -175,12 +175,12 @@ def test_half_the_mde_is_detected_far_less_often() -> None:
 
     A test band wide enough to accept any plausible number would pass whatever
     the formula said. Halving the planted effect has to collapse the detection
-    rate, and it does: 80% to 20%.
+    rate, and it does: 77% to 23%.
     """
     mde = mde_mcnemar(CASES, pass_rate=BASELINE_PASS_RATE, discordant_rate=ASSUMED_DISCORDANT)
     assert mde.effect_pass_rate_points is not None
     power = simulate_effect(ASSUMED_DISCORDANT, mde.effect_pass_rate_points / 2, sims=800, seed=3)
-    assert power == pytest.approx(0.20, abs=0.07)
+    assert power == pytest.approx(0.225, abs=0.07)
 
 
 # --- the bootstrap interval covers the truth --------------------------------
@@ -191,7 +191,7 @@ def test_the_paired_bootstrap_interval_covers_the_true_difference() -> None:
 
     Differences are drawn from a normal with a known mean of -0.3 points, the
     interval is computed by the real function, and coverage comes back at
-    94.7%. An interval that was really 70% - the result of resampling the two
+    94.5%. An interval that was really 70% - the result of resampling the two
     arrays independently, or of a percentile taken off the wrong tail - could
     not pass this.
 
@@ -238,7 +238,7 @@ def test_the_paired_bootstrap_recovers_a_planted_mean_difference() -> None:
 def test_benjamini_hochberg_controls_the_false_discovery_proportion() -> None:
     """Nine true nulls and three real effects, repeatedly.
 
-    The realised false discovery proportion averages 4.4%, at or under the 5%
+    The realised false discovery proportion averages 4.3%, at or under the 5%
     the procedure promises. A correction applied in the wrong direction -
     scaling by rank/m instead of m/rank - would let the proportion run well
     past it.
@@ -255,7 +255,7 @@ def test_benjamini_hochberg_controls_the_false_discovery_proportion() -> None:
         false_discoveries = int(rejected[:true_nulls].sum())
         proportions.append(false_discoveries / discoveries if discoveries else 0.0)
     realised = float(np.mean(proportions))
-    assert realised == pytest.approx(0.044, abs=0.02)
+    assert realised == pytest.approx(0.043, abs=0.02)
     assert realised <= FDR_ALPHA + 0.01
 
 
@@ -274,8 +274,8 @@ def test_kappa_recovers_perfect_agreement_and_chance_agreement() -> None:
 
     Identical raters must give exactly 1.0. Two raters drawing independently
     from the same distribution agree only by chance, which is what kappa is
-    defined to report as zero - and it returns +0.039 on 600 cases, where raw
-    agreement is about 26%.
+    defined to report as zero - and it returns +0.002 on 600 cases, where raw
+    agreement is 26%.
     """
     categories = ["billing", "technical", "account", "general"]
     generator = np.random.default_rng(6)

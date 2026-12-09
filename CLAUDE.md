@@ -117,6 +117,10 @@ reports/               # generated run reports (gitignored), except
                        # calibration.json, which is a committed record of the
                        # measuring instruments rather than a per-run render
 data/calibration/      # human_labels.jsonl: human 1-5 scores for the judge
+data/baseline.json     # the pinned production run id. Committed and reviewed;
+                       # moved only by `regressor promote`, never automatically
+policy.json            # decision thresholds. Optional: absent means they track
+                       # the latest measured noise floor
 ```
 
 Supporting files: `.env.example` documents required secrets (real values live
@@ -155,6 +159,15 @@ uv run regressor calibrate judge               # judge vs human labels
 uv run regressor calibrate noise-floor --prompt v1_baseline --runs 10
 uv run regressor calibrate mde                 # smallest detectable change
 uv run regressor label                         # score summaries, judge hidden
+
+# Detect regressions. `compare` exits 1 on BLOCK and 0 otherwise.
+uv run regressor baseline                      # show the pinned production run
+uv run regressor promote <run_id>              # pin one, deliberately
+uv run regressor policy                        # the thresholds, and their derivation
+uv run regressor policy --write                # commit them as a reviewed artefact
+uv run regressor compare <run_id>              # structured diff against the baseline
+uv run regressor compare <run_id> --json       # the same diff as one document
+uv run regressor compare <run_id> --no-gate    # report without failing the build
 ```
 
 Use `uv run <cmd>` rather than `pip`, a hand-rolled virtualenv, or a bare
@@ -493,10 +506,136 @@ survivors. Human labels cost hours and cannot be regenerated; anything that
 selects a run to compare them against excludes `kind = 'calibration'` and
 NULL-kind legacy rows.
 
-**Not implemented yet**: baseline storage and comparison, the run report, and
-Slack alerting. Runs are recorded with everything a comparison needs, and the
-calibration now says what a comparison would have to clear, but nothing yet
-reads two runs, measures the discordant rate between them, or decides that a
-delta is a regression. The one calibration still missing is a human-human
-baseline on summary quality: the 0.672 above is category agreement, so it is
-unknown whether 0.573 sits below human parity or at it.
+Session 6 complete: regression detection. `compare.py` pairs a candidate run
+against a baseline on example ids and reports each tier separately in its own
+units - percentage points of pass rate via the exact McNemar test below 25
+discordant pairs, rubric points via a 10,000-resample paired bootstrap. Both
+report an effect beside the p-value, never one alone: a significant result
+smaller than the instrument's own noise floor is not a finding, and a large
+effect at p = 0.4 on six flips is not one either, and each failure looks like
+success when only half the pair is printed.
+
+Three things in that module are load-bearing. The pairing is an intersection
+on example id that reports what it dropped, because silently intersecting two
+case sets lets coverage loss - a failed judge call, a reference added since -
+read as a quality change. Repeated samples are refused rather than collapsed:
+five samples of one email are five measurements of one case, so treating them
+as five pairs would multiply n by five and shrink every p-value, manufacturing
+significance out of re-asking the same question. And caveats carry a scope as
+well as a severity, which is what lets a changed rubric block tier 2 and leave
+tier 1 standing - tier 1 involves no judge, and failing the whole comparison
+would discard a usable deterministic result while reporting a rubric edit as a
+quality drop.
+
+The tier-1 MDE is re-derived from the discordant rate measured between the two
+runs in hand, which is what the session-5 note above asks for and what nothing
+could do until there were two runs to compare. On the two recorded eval runs
+the measured rate is 0.010 against the stored assumption of 0.219.
+
+`baseline.py` pins one run id in `data/baseline.json`, and **promotion is never
+automatic**. A system that advanced its own baseline on a green build would
+ratchet: each run becomes what the next is measured against, so a sequence of
+changes each one case worse than the last passes every individual check and
+arrives anywhere at all. `promote` is the only writer and a test greps the
+package to keep it that way, since an import from a future gate is how that
+would be introduced. `resolve_baseline` has no fallback to "the latest run",
+because that fallback is what makes a baseline implicit, and an implicit
+baseline cannot be reviewed in a pull request. The pointer stores identity -
+prompt, model, judge, rubric, dataset - and no scores: a stored pass rate would
+be a second copy of the truth that goes stale the moment a grader is fixed.
+Promotion carries no quality gate of its own, because pinning a worse run is
+sometimes the right call and encoding a threshold there would prevent a
+decision that belongs to the promoter; what is refused is a run that cannot be
+a baseline at all - aborted, `kind = 'calibration'`, empty of rows, or named by
+a pointer the log disagrees with.
+
+`slices.py` runs both tests again inside each pre-registered slice, corrected
+across slices with Benjamini-Hochberg and reported as q-values. Pre-registration
+is structural: the membership function takes only the examples, so no result can
+influence which hypotheses are tested. The three dataset properties the README
+warns about each had to be handled - `difficulty: hard` and the `ambiguous` tag
+select the same rows and are collapsed into one hypothesis, because correcting
+across both counts one question twice; `typos` and `sarcastic` have no members
+and are excluded rather than tested, since counting them enlarges the family
+while contributing nothing; and anything under twenty paired cases is flagged
+loudly, because the failure mode is quoting a small slice as a finding. The two
+tiers are corrected separately, with a test pinning that adding judged cases
+cannot move a tier-1 q-value.
+
+`policy.py` turns all of it into PASS, WARN or BLOCK, and is the only module
+that decides anything. Its thresholds are derived rather than chosen, and the
+derivation is written out as a comment because a threshold whose origin is not
+recorded is indistinguishable from a round number: the noise floor gives the
+run-to-run standard deviation of one run, a comparison subtracts two runs that
+each carry it independently, so the difference has standard deviation
+sigma*sqrt(2), and the band is the larger of the two-sided 95% bound on that
+and the directly observed span. **A drop at or inside the measured floor can
+never BLOCK**, and that is enforced at decision time rather than only in the
+defaults, with an adversarial test that sets `block_drop` to zero and turns off
+the significance requirement and still requires WARN. Thresholds are
+configurable; the measured floor is not, and it is re-read from the calibration
+on every decision, which is what makes the clamp enforceable. With no floor
+measured at all, nothing can block however it is configured.
+
+WARN and BLOCK are separated by significance rather than by a second, larger
+number. No measurement in this project supports a claim that a regression is
+serious at two floors and tolerable at one and a half, so a multiplier would
+reintroduce the arbitrariness the derivation removes. The consequence is worth
+knowing: on 96 cases BLOCK needs at least six one-directional flips, so a
+five-case regression warns and never blocks. The fix for that is more cases,
+not a lower threshold.
+
+`regressor compare` renders the four sections in the order a reviewer reads in -
+verdict, per-tier statistics, per-slice table, then the cases that actually
+moved, with both outputs, both judged scores and the judge's reasoning. Every
+section above the last is an aggregate, and an aggregate cannot be acted on:
+"tier 1 fell 8.3 points" says nothing about whether the prompt broke refund
+emails or started answering in the wrong language. Fixes are shown beside
+breaks, because an edit that repairs six cases and breaks six has a flat pass
+rate and is not a neutral change - it swapped which inputs work.
+
+`tests/test_recovery.py` validates the statistics against synthetic data with a
+known true answer, which is a different claim from the hand-computed tables
+elsewhere: those prove a formula was transcribed correctly, and cannot catch a
+test that is correctly implemented and wrong for the job. Measured by seeded
+simulation: the exact test rejects 3.5% of the time under the null at the
+assumed discordant rate, and **zero times in 800 comparisons** at the rate two
+identical runs actually showed; the bootstrap's 95% interval covers a planted
+difference 94.5% of the time; Benjamini-Hochberg holds the realised false
+discovery proportion to 4.3%; kappa returns exactly 1.0 for identical raters
+and +0.002 for independent ones.
+
+That file also records an honest discrepancy. `mde_mcnemar` says 13.2 points is
+detectable at 80% power; planting exactly that drop and running the real test
+detects it 77.3% of the time, because the formula solves a normal-approximation
+relation while the test quoted beside it is the exact binomial, which is
+conservative on discrete data. The stated MDE is therefore mildly optimistic.
+Half the MDE comes back at 23%, which is what keeps the power band from being
+wide enough to accept any answer.
+
+Mutation testing found two gaps in those tests and is worth repeating when
+adding more. Deleting the monotonicity step from Benjamini-Hochberg broke
+nothing, because the function had no direct unit test at all - its hand-worked
+example had been checked in a shell and never written down. And the
+interval-coverage test passed with the pairing deliberately broken, because its
+baseline was a constant and resampling a constant independently changes
+nothing. Both are fixed and both mutations now fail.
+
+**Not implemented yet**: Slack alerting, and a rendered run report. The gate
+decides and explains itself on the terminal or as JSON, but nothing posts that
+verdict anywhere.
+
+Two known problems to solve before this runs in CI for real. **The pinned
+baseline is not reachable from a fresh checkout**: `data/baseline.json` is
+committed and `.regressor/runs.db` is gitignored, so CI has the pointer and
+none of the runs. `resolve_baseline` diagnoses this and names the configuration
+to re-run, but the workflow needs an actual answer - re-run the pinned config
+each time, or persist the run log as a cache artefact. And **tier-2 slice
+analysis is not possible on this dataset**: nine of eleven tier-2 slices sit
+under twenty paired cases, because only 41 of 96 dev cases carry a reference
+summary, so a summary-quality regression inside a slice cannot be detected
+here at all.
+
+The one calibration still missing is a human-human baseline on summary
+quality: the 0.672 above is category agreement, so it is unknown whether 0.573
+sits below human parity or at it.

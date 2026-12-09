@@ -16,12 +16,12 @@ git config core.hooksPath .githooks    # enable the secret-scanning pre-commit h
 uv run pytest
 ```
 
-Status: golden dataset authored and locked; evaluation engine and calibration
-toolkit built and measured. Baseline comparison, the run report and Slack
-alerting are not implemented yet — runs are recorded with everything a
-comparison needs, and the calibration below says what a comparison would have
-to clear, but nothing yet reads two runs and decides that a delta is a
-regression.
+Status: dataset authored and locked, evaluation engine built, instruments
+calibrated, and regression detection working end to end — a candidate run can
+be compared against a pinned baseline and gated on the result. Slack alerting
+and a rendered run report are not implemented yet: the gate decides and
+explains itself on the terminal or as JSON, but nothing posts that verdict
+anywhere.
 
 ## The golden dataset
 
@@ -257,3 +257,126 @@ size; calibration runs therefore neither read nor write either cache.
   measure the rate from the actual pair of runs rather than inherit this
   assumption. What holds regardless: fewer than six one-directional flips
   cannot reach significance at any n.
+
+## Detecting regressions
+
+```bash
+uv run regressor promote <run_id>        # pin a baseline, deliberately
+uv run regressor policy                  # the thresholds, and where they came from
+uv run regressor compare <run_id>        # structured diff; exits 1 on BLOCK
+uv run regressor compare <run_id> --json # the same diff as one document
+```
+
+A comparison is **paired on example id** — the same emails on both sides, so
+the fact that some emails are simply harder cancels instead of being charged to
+the change under test. That pairing is what lets 96 cases see anything at all.
+The two tiers are reported separately in their own units and never combined:
+percentage points of pass rate for the category tier via the exact McNemar test
+(switching to a continuity-corrected chi-square at 25 discordant pairs or
+more), and
+rubric points for the summary tier via a 10,000-resample paired bootstrap.
+
+Both tiers report an **effect beside the p-value**, never one alone. A
+significant result smaller than the instrument's own noise floor is not a
+finding; a large effect at p = 0.4 on six flipped cases is not one either. Each
+failure looks like success if only half the pair is printed.
+
+### The verdict, and where its thresholds come from
+
+`compare` ends in PASS, WARN or BLOCK and exits 1 only on BLOCK. The thresholds
+are not chosen — they are derived from the measured noise floor, and the
+derivation is written out in `policy.py`:
+
+> `calibrate noise-floor` gives σ, the run-to-run standard deviation of **one**
+> run. A comparison subtracts two runs, each carrying that movement
+> independently, so the difference has standard deviation **σ√2**. The band is
+> the larger of the two-sided 95% bound on that difference and the directly
+> observed span.
+
+Dropping the `√2` would understate the band by 29% and put the block threshold
+*inside* the noise. On the measured calibration the two estimates agree, which
+checks both: tier 1's bound is 0.0202 against an observed span of 0.0208.
+
+**A drop at or inside the measured floor can never produce BLOCK** — enforced
+at decision time, not just in the defaults. The test for it is adversarial: the
+config sets `block_drop` to zero and turns off the significance requirement,
+and the verdict must still come back WARN. Thresholds are configurable; the
+measured floor is not.
+
+WARN and BLOCK are separated by **significance**, not by a second larger
+number. Nothing measured here supports "serious at two floors, tolerable at one
+and a half". The consequence is worth knowing: on 96 cases BLOCK needs at least
+six one-directional flips, so a five-case regression warns and never blocks.
+The fix for that is more cases, not a lower threshold.
+
+### What the diff shows
+
+Four sections, in reading order: the verdict; per-tier statistics with the
+discordant counts `b` and `c` given explicitly; a per-slice table with
+Benjamini-Hochberg q-values across slices; and the cases that actually moved,
+with both outputs side by side. That last section is the one a reviewer acts
+on — every section above it is an aggregate, and "tier 1 fell 8.3 points" says
+nothing about *which* emails stopped working. Fixes are shown beside breaks,
+because a change that repairs six cases and breaks six has a flat pass rate and
+is not neutral: it swapped which inputs work.
+
+The baseline is a **pinned run id** in `data/baseline.json`, moved only by
+`regressor promote`. Nothing advances it automatically, and a test greps the
+package to keep it that way. A gate that advanced its own baseline on a green
+build would ratchet: each run becomes what the next is measured against, so a
+sequence of changes each one case worse than the last passes every individual
+check and arrives anywhere at all.
+
+### The statistics are validated by simulation
+
+Hand-computed tables prove a formula was transcribed correctly. They cannot
+catch a test that is correctly implemented and wrong for the job — one whose
+real false-positive rate is 20%, or whose minimum detectable effect is out by a
+factor of two. So `tests/test_recovery.py` plants a known truth in synthetic
+data and asserts the pipeline recovers it. Seeded, so every figure is
+deterministic:
+
+| property | measured | expected |
+|---|---|---|
+| McNemar rejection under the null, at the *assumed* ψ = 0.219 | 3.5% | ≤ 5% |
+| McNemar rejection under the null, at the *measured* ψ = 0.0069 | **0 of 800** | ≈ 0 |
+| Power at the stated tier-1 MDE | **77.3%** | 80% |
+| Power at half the MDE | 22.5% | — |
+| Paired bootstrap 95% interval coverage | 94.5% | 95% |
+| Benjamini-Hochberg realised false discovery proportion | 4.3% | ≤ 5% |
+| Cohen's κ, identical raters | 1.000 | 1.0 |
+| Cohen's κ, independent raters (26% raw agreement) | +0.002 | ≈ 0 |
+
+The second row is the central claim, tested rather than asserted: at the
+discordant rate two identical runs of this prompt actually showed, the test
+reports a regression **zero times in 800 simulated comparisons**.
+
+The third row is a real discrepancy, recorded rather than smoothed over. The
+MDE formula solves a normal-approximation relation while the test quoted beside
+it is the exact binomial, which is conservative on discrete data, so **the
+stated MDE is mildly optimistic** — a change exactly at it is caught 77% of
+the time, not 80%.
+
+Mutation testing found two gaps in those tests, which is the reason to do it.
+Deleting the monotonicity step from Benjamini-Hochberg broke nothing, because
+the function had no direct unit test at all; and the coverage test passed with
+the pairing deliberately broken, because its baseline was a constant and
+resampling a constant independently changes nothing. Both are fixed, and both
+mutations now fail.
+
+### Limitations of the gate
+
+- **Tier-2 slice analysis is not possible on this dataset.** Nine of eleven
+  tier-2 slices sit under 20 paired cases, because only 41 of 96 dev cases
+  carry a reference summary. A summary-quality regression *inside a slice*
+  cannot be detected here.
+- **The pinned baseline is not reachable from a fresh checkout.**
+  `data/baseline.json` is committed and the run log is gitignored, so CI has
+  the pointer and none of the runs. The error says which configuration to
+  re-run, but the workflow still needs an answer.
+- **Below six one-directional flips nothing is significant at any n**, so a
+  change that quietly degrades 3% of inputs is invisible to the category tier.
+- **A `--samples N` run cannot be compared.** Repeated samples of one email are
+  repeated measurements of one case, not independent pairs; collapsing them is
+  a modelling decision with more than one right answer, so it is refused rather
+  than made silently.
