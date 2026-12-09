@@ -421,6 +421,7 @@ def mde_mcnemar(
     discordant_rate: float | None = None,
     alpha: float = ALPHA,
     power: float = POWER,
+    source: str | None = None,
 ) -> McNemarMde:
     """Smallest pass-rate change the paired category test would catch.
 
@@ -477,7 +478,11 @@ def mde_mcnemar(
             )
         discordant_rate = derived
     else:
-        source = "supplied"
+        # `source` lets a caller say where the rate came from. A rate measured
+        # from the two runs being compared and one typed on the command line
+        # support very different claims, and the result is quoted without its
+        # provenance otherwise.
+        source = source or "supplied"
         if not 0.0 < discordant_rate <= 1.0:
             raise ValueError(f"discordant_rate must be in (0, 1], got {discordant_rate}")
 
@@ -712,4 +717,286 @@ def summarise_repeats(values: Sequence[float]) -> RepeatSummary:
         p95=nearest_rank_percentile(values, 0.95),
         minimum=float(sample.min()),
         maximum=float(sample.max()),
+    )
+
+
+# --- paired comparison of two runs ------------------------------------------
+#
+# Calibration above asks how much a number moves on its own. These ask whether
+# a number moved for a reason. The two halves share the same discipline: an
+# effect travels with its p-value, because a significant result that is smaller
+# than the instrument's own noise is not a finding, and a large effect with a
+# p-value of 0.4 on six cases is not one either.
+
+# Below this many discordant pairs the chi-square approximation is unreliable,
+# so the exact binomial is used instead. 25 is the conventional cut and it is
+# also where this dataset lives: 96 dev cases produce single-digit discordant
+# counts for anything short of a category-wide break.
+EXACT_MCNEMAR_MAX_DISCORDANT = 25
+
+# 10,000 rather than the 5,000 used for calibration standard errors. A
+# percentile interval reads two order statistics off the tail of the resample
+# distribution, and the tail is where resampling noise concentrates.
+BOOTSTRAP_RESAMPLES = 10_000
+
+MCNEMAR_EXACT = "exact binomial"
+MCNEMAR_CHI2 = "chi-square with continuity correction"
+
+
+def mcnemar_chi2_p_value(newly_broken: int, newly_fixed: int) -> float:
+    """Continuity-corrected chi-square McNemar p-value, for large counts.
+
+    `(|b - c| - 1)^2 / (b + c)` against chi-square with one degree of freedom.
+    Edwards' correction is subtracted from the absolute difference rather than
+    added, so a difference of one or less yields a statistic of zero and a
+    p-value of one: with b and c that close there is nothing to detect.
+    """
+    discordant = newly_broken + newly_fixed
+    if discordant == 0:
+        return 1.0
+    corrected = max(0.0, abs(newly_broken - newly_fixed) - 1.0)
+    statistic = corrected**2 / discordant
+    return float(stats.chi2.sf(statistic, df=1))
+
+
+@dataclass(frozen=True)
+class McNemarResult:
+    """A paired category-tier comparison, with its discordant counts exposed.
+
+    `newly_broken` and `newly_fixed` are reported rather than folded into the
+    p-value because they answer different questions. 6 broken and 0 fixed and
+    30 broken and 24 fixed give almost the same p-value and describe completely
+    different changes - the first is a narrow regression, the second is a
+    rewrite that churned half the dataset and landed in the same place. A
+    reviewer needs to see which one happened.
+    """
+
+    n_pairs: int
+    both_pass: int
+    newly_broken: int
+    newly_fixed: int
+    both_fail: int
+    p_value: float
+    test: str
+    alpha: float
+    # Effect size, in the units a reviewer thinks in. Positive favours the
+    # candidate: `newly_fixed` minus `newly_broken`.
+    delta_cases: int
+    delta_pass_rate: float
+    baseline_pass_rate: float
+    candidate_pass_rate: float
+    # Measured, never assumed. CLAUDE.md requires a comparison to take this
+    # from the pair of runs in front of it: assuming 2p(1-p) describes two
+    # unrelated systems, and two revisions of one prompt fail on mostly the
+    # same cases.
+    discordant_rate: float
+    odds_ratio: float | None
+    odds_ratio_note: str | None
+    # Below `min_flips_for_significance` no arrangement of these counts can
+    # reach alpha, so a non-significant result says nothing about the change.
+    min_flips_for_significance: int
+
+    @property
+    def discordant(self) -> int:
+        return self.newly_broken + self.newly_fixed
+
+    @property
+    def significant(self) -> bool:
+        return self.p_value < self.alpha
+
+    @property
+    def underpowered(self) -> bool:
+        """Whether the discordant count is too small for any verdict.
+
+        A separate question from significance. With four flips the test cannot
+        reach alpha however they are arranged, so "not significant" is a
+        statement about the dataset rather than about the change.
+        """
+        return self.discordant < self.min_flips_for_significance
+
+
+def mcnemar(
+    *,
+    both_pass: int,
+    newly_broken: int,
+    newly_fixed: int,
+    both_fail: int,
+    alpha: float = ALPHA,
+) -> McNemarResult:
+    """Paired test on a 2x2 table of two runs' pass/fail verdicts.
+
+    `newly_broken` is the count the baseline passed and the candidate failed;
+    `newly_fixed` is the reverse. Only those two enter the test - a case both
+    runs got right carries no information about which is better - but all four
+    cells are required so that nothing on the result can contradict anything
+    else on it: the pair count and both pass rates are derived from the table
+    rather than passed in alongside it.
+    """
+    cells = (both_pass, newly_broken, newly_fixed, both_fail)
+    if any(cell < 0 for cell in cells):
+        raise ValueError("a 2x2 cell count cannot be negative")
+    n_pairs = sum(cells)
+    if n_pairs == 0:
+        raise ValueError("cannot test zero pairs")
+
+    discordant = newly_broken + newly_fixed
+    exact = discordant < EXACT_MCNEMAR_MAX_DISCORDANT
+    p_value = (
+        mcnemar_p_value(newly_broken, newly_fixed)
+        if exact
+        else mcnemar_chi2_p_value(newly_broken, newly_fixed)
+    )
+
+    if newly_broken == 0 or newly_fixed == 0:
+        odds_ratio: float | None = None
+        note: str | None = (
+            "undefined: every discordant pair points the same way, which is the "
+            "clearest possible result rather than a missing one"
+            if discordant
+            else "undefined: no case changed verdict"
+        )
+    else:
+        odds_ratio = newly_fixed / newly_broken
+        note = None
+
+    return McNemarResult(
+        n_pairs=n_pairs,
+        both_pass=both_pass,
+        newly_broken=newly_broken,
+        newly_fixed=newly_fixed,
+        both_fail=both_fail,
+        p_value=p_value,
+        test=MCNEMAR_EXACT if exact else MCNEMAR_CHI2,
+        alpha=alpha,
+        delta_cases=newly_fixed - newly_broken,
+        delta_pass_rate=(newly_fixed - newly_broken) / n_pairs,
+        baseline_pass_rate=(both_pass + newly_broken) / n_pairs,
+        candidate_pass_rate=(both_pass + newly_fixed) / n_pairs,
+        discordant_rate=discordant / n_pairs,
+        odds_ratio=odds_ratio,
+        odds_ratio_note=note,
+        min_flips_for_significance=min_flips_for_significance(alpha),
+    )
+
+
+@dataclass(frozen=True)
+class PairedBootstrapResult:
+    """A paired bootstrap on per-example score differences.
+
+    The confidence interval is the primary result and the p-value is reported
+    beside it, not instead of it. An interval says how large the change might
+    be, which is the question a threshold needs answered; a p-value only says
+    whether zero is implausible, and on 41 judged cases zero is implausible for
+    effects far smaller than the judge's own run-to-run drift.
+    """
+
+    n: int
+    baseline_mean: float
+    candidate_mean: float
+    mean_difference: float
+    ci_low: float
+    ci_high: float
+    confidence: float
+    resamples: int
+    seed: int
+    sd_of_differences: float | None
+    # Cohen's d_z: the mean difference in units of its own standard deviation.
+    # Undefined when every pair moved by the same amount, which includes the
+    # common case of no pair moving at all.
+    standardised_effect: float | None
+    p_value: float
+    note: str | None = None
+
+    @property
+    def excludes_zero(self) -> bool:
+        """Whether the interval rules out "no change" at this confidence."""
+        return not (self.ci_low <= 0.0 <= self.ci_high)
+
+
+def paired_bootstrap_difference(
+    baseline: Sequence[float],
+    candidate: Sequence[float],
+    *,
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    confidence: float = 0.95,
+    seed: int = 0,
+) -> PairedBootstrapResult:
+    """Percentile bootstrap on the mean of per-example differences.
+
+    Both sequences are taken rather than their differences, for the same reason
+    `mcnemar` takes all four cells: it makes it impossible for the reported
+    means to disagree with the reported difference between them. They must
+    already be aligned - element i of each is the same example - which is the
+    caller's job, because only the caller knows which ids paired.
+
+    **Pairs are resampled, not values.** Drawing baseline and candidate scores
+    independently would discard the pairing and inflate the interval by the
+    between-case variance the paired design exists to cancel: the same hard
+    email is hard in both runs, and that shared difficulty is not uncertainty
+    about the change.
+
+    Seeded, because an interval that moves every time it is recomputed cannot
+    be quoted in a report. The seed is an argument so a caller can show the
+    interval is stable across several of them.
+    """
+    if len(baseline) != len(candidate):
+        raise ValueError(
+            f"paired samples must be the same length, got {len(baseline)} and {len(candidate)}"
+        )
+    if not baseline:
+        raise ValueError("cannot bootstrap an empty sample")
+    if not 0.0 < confidence < 1.0:
+        raise ValueError(f"confidence must lie strictly inside (0, 1), got {confidence}")
+
+    first = np.asarray(baseline, dtype=float)
+    second = np.asarray(candidate, dtype=float)
+    differences = second - first
+    observed = float(differences.mean())
+
+    generator = np.random.default_rng(seed)
+    # Resample case indices once per draw and apply them to both arrays, so
+    # every resample keeps each example's two scores together.
+    indices = generator.integers(0, differences.size, size=(resamples, differences.size))
+    means = differences[indices].mean(axis=1)
+
+    tail = (1.0 - confidence) / 2.0
+    low, high = np.quantile(means, [tail, 1.0 - tail])
+
+    sd: float | None = None
+    standardised: float | None = None
+    note: str | None = None
+    if differences.size >= MIN_SAMPLE_FOR_SD:
+        sd = float(differences.std(ddof=1))
+        if sd > 0.0:
+            standardised = observed / sd
+        else:
+            note = (
+                "every pair moved by the same amount, so the standardised effect is "
+                "undefined - with no spread there is nothing to standardise by"
+            )
+    else:
+        note = f"{differences.size} pair(s): a standard deviation needs at least two"
+
+    # Achieved significance level from the resample distribution: how much of
+    # it falls on the far side of zero, doubled for a two-sided question. This
+    # inherits the percentile method's weaknesses and is reported as a
+    # companion to the interval rather than as the result.
+    below = float(np.mean(means <= 0.0))
+    above = float(np.mean(means >= 0.0))
+    p_value = float(min(1.0, 2.0 * min(below, above)))
+
+    return PairedBootstrapResult(
+        n=differences.size,
+        baseline_mean=float(first.mean()),
+        candidate_mean=float(second.mean()),
+        mean_difference=observed,
+        ci_low=float(low),
+        ci_high=float(high),
+        confidence=confidence,
+        resamples=resamples,
+        seed=seed,
+        sd_of_differences=sd,
+        standardised_effect=standardised,
+        p_value=p_value,
+        note=note,
     )

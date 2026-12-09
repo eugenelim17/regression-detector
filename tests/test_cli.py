@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from regressor.baseline import load_pointer
 from regressor.calibration import load_human_labels
 from regressor.cli import _select_examples, main
 from regressor.dataset import (
@@ -791,6 +792,109 @@ def test_calibrate_judge_keeps_its_labels_when_a_calibration_repeat_lands(
     assert section["run_id"] == judged_id
     assert section["matched"] == 1
     assert section["stale_labels"] == []
+
+
+# --- baseline pointer -------------------------------------------------------
+
+
+def scripted_confirm(monkeypatch: pytest.MonkeyPatch, answer: bool) -> None:
+    def confirm(*_args: object, **_kwargs: object) -> bool:
+        return answer
+
+    monkeypatch.setattr("regressor.cli.Confirm.ask", staticmethod(confirm))
+
+
+def baseline_argv(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "--data-dir",
+        str(tmp_path / "data"),
+        *extra,
+        "--baseline",
+        str(tmp_path / "baseline.json"),
+    ]
+
+
+def test_baseline_with_nothing_pinned_exits_zero_and_says_what_to_do(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unpinned baseline is a legitimate starting state, not a failure."""
+    _, db, _ = judged_fixture(tmp_path)
+    code = main(baseline_argv(tmp_path, "baseline", "--db", str(db)))
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "No baseline is pinned" in out
+    assert "regressor promote" in out
+
+
+def test_promote_pins_the_run_and_writes_the_pointer(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, db, run_id = judged_fixture(tmp_path)
+    code = main(
+        baseline_argv(tmp_path, "promote", run_id, "--db", str(db), "--by", "eugene", "--yes")
+    )
+    capsys.readouterr()
+    assert code == 0
+    pointer = load_pointer(tmp_path / "baseline.json")
+    assert pointer is not None
+    assert pointer.run_id == run_id
+    assert pointer.promoted_by == "eugene"
+
+
+def test_promote_writes_nothing_when_the_confirmation_is_declined(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Declining must leave the old pointer exactly as it was.
+
+    This is the prompt that makes "deliberate" mean anything, so answering no
+    has to be a real abort rather than a cosmetic pause.
+    """
+    _, db, run_id = judged_fixture(tmp_path)
+    scripted_answers(monkeypatch, ["", ""])
+    scripted_confirm(monkeypatch, False)
+
+    code = main(baseline_argv(tmp_path, "promote", run_id, "--db", str(db), "--by", "eugene"))
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "Nothing was written" in out
+    assert load_pointer(tmp_path / "baseline.json") is None
+
+
+def test_promoting_the_already_pinned_run_changes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, db, run_id = judged_fixture(tmp_path)
+    argv = baseline_argv(tmp_path, "promote", run_id, "--db", str(db), "--by", "eugene", "--yes")
+    assert main(argv) == 0
+    before = (tmp_path / "baseline.json").read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    assert main(argv) == 0
+
+    out = capsys.readouterr().out
+    assert "already the pinned baseline" in out
+    assert (tmp_path / "baseline.json").read_text(encoding="utf-8") == before
+
+
+def test_promote_refuses_a_calibration_repeat_from_the_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data_dir, db, _ = judged_fixture(tmp_path)
+    repeat = asyncio.run(calibration_repeat_in(db, data_dir, summary="A repeat's answer.", score=3))
+    code = main(
+        baseline_argv(tmp_path, "promote", repeat, "--db", str(db), "--by", "eugene", "--yes")
+    )
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "not an eval run" in out
+    assert load_pointer(tmp_path / "baseline.json") is None
+
+
+def test_running_an_eval_does_not_create_a_baseline_pointer(tmp_path: Path) -> None:
+    """Nothing but `promote` may pin production."""
+    judged_fixture(tmp_path)
+    assert not (tmp_path / "baseline.json").exists()
 
 
 def test_add_count_authors_several_cases_in_one_sitting(

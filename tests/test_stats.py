@@ -9,16 +9,22 @@ module in the project where a wrong number would look most authoritative.
 import pytest
 
 from regressor.stats import (
+    BOOTSTRAP_RESAMPLES,
+    EXACT_MCNEMAR_MAX_DISCORDANT,
+    MCNEMAR_CHI2,
+    MCNEMAR_EXACT,
     bootstrap_kappa_interval,
     bootstrap_se_of_mean,
     cohen_kappa,
     independence_discordant_rate,
     interpret_kappa,
+    mcnemar,
     mcnemar_p_value,
     mde_mcnemar,
     mde_paired_bootstrap,
     min_flips_for_significance,
     nearest_rank_percentile,
+    paired_bootstrap_difference,
     summarise_repeats,
 )
 
@@ -522,3 +528,181 @@ def test_one_item_cannot_be_resampled() -> None:
     interval = bootstrap_kappa_interval([4], [5], SCORES, weighting="quadratic")
     assert interval.low is None
     assert interval.note == "too few items to resample"
+
+
+# --- paired comparison ------------------------------------------------------
+#
+# The exact/approximate switch is tested from both sides of the boundary,
+# because a comparison that silently used the chi-square approximation at six
+# discordant pairs would report a p-value the data cannot support - and that is
+# precisely the count a 96-case dataset produces.
+
+
+def test_mcnemar_exact_p_value_matches_hand_computation() -> None:
+    """Six flips all one way is 2 x 0.5^6 exactly."""
+    result = mcnemar(both_pass=78, newly_broken=6, newly_fixed=0, both_fail=12)
+    assert result.test == MCNEMAR_EXACT
+    assert result.p_value == pytest.approx(2 * 0.5**6)
+    assert result.p_value == pytest.approx(0.03125)
+
+
+def test_mcnemar_uses_the_exact_test_up_to_the_boundary() -> None:
+    """24 discordant pairs is still exact; the switch is at 25."""
+    result = mcnemar(both_pass=70, newly_broken=24, newly_fixed=0, both_fail=2)
+    assert result.discordant == EXACT_MCNEMAR_MAX_DISCORDANT - 1
+    assert result.test == MCNEMAR_EXACT
+    assert result.p_value == pytest.approx(2 * 0.5**24)
+
+
+def test_mcnemar_switches_to_chi_square_at_twenty_five_discordant_pairs() -> None:
+    """At the boundary the approximation takes over, and it disagrees.
+
+    The two tests must not be interchangeable here, or the switch would be
+    cosmetic: the exact p-value for 25 one-directional flips is about 26 times
+    smaller than the approximation's.
+    """
+    result = mcnemar(both_pass=69, newly_broken=25, newly_fixed=0, both_fail=2)
+    assert result.discordant == EXACT_MCNEMAR_MAX_DISCORDANT
+    assert result.test == MCNEMAR_CHI2
+    exact = 2 * 0.5**25
+    assert result.p_value != pytest.approx(exact)
+    assert result.p_value > exact
+
+
+def test_mcnemar_continuity_correction_neutralises_a_difference_of_one() -> None:
+    """(|b - c| - 1)^2 is zero when b and c differ by one, so p is exactly 1.
+
+    Edwards' correction is subtracted, not added. Getting that sign backwards
+    would make near-ties look significant, which is the direction that matters.
+    """
+    result = mcnemar(both_pass=60, newly_broken=13, newly_fixed=12, both_fail=11)
+    assert result.test == MCNEMAR_CHI2
+    assert result.p_value == 1.0
+
+
+def test_mcnemar_derives_the_pass_rates_from_the_table() -> None:
+    """Both pass rates and the pair count come from the four cells.
+
+    Passing them in alongside the table is what lets a report state a delta
+    that its own 2x2 contradicts.
+    """
+    result = mcnemar(both_pass=80, newly_broken=4, newly_fixed=1, both_fail=11)
+    assert result.n_pairs == 96
+    assert result.baseline_pass_rate == pytest.approx(84 / 96)
+    assert result.candidate_pass_rate == pytest.approx(81 / 96)
+    assert result.delta_cases == -3
+    assert result.delta_pass_rate == pytest.approx(-3 / 96)
+    assert result.discordant_rate == pytest.approx(5 / 96)
+
+
+def test_mcnemar_reports_an_undefined_odds_ratio_when_every_flip_agrees() -> None:
+    """b/c with a zero is undefined, and that is the clearest result, not a gap."""
+    result = mcnemar(both_pass=78, newly_broken=6, newly_fixed=0, both_fail=12)
+    assert result.odds_ratio is None
+    assert result.odds_ratio_note is not None
+    assert "same way" in result.odds_ratio_note
+
+    unchanged = mcnemar(both_pass=84, newly_broken=0, newly_fixed=0, both_fail=12)
+    assert unchanged.odds_ratio is None
+    assert unchanged.odds_ratio_note is not None
+    assert "no case changed verdict" in unchanged.odds_ratio_note
+
+
+def test_mcnemar_odds_ratio_is_fixed_over_broken() -> None:
+    result = mcnemar(both_pass=70, newly_broken=4, newly_fixed=8, both_fail=14)
+    assert result.odds_ratio == pytest.approx(2.0)
+    assert result.odds_ratio_note is None
+
+
+def test_mcnemar_flags_a_discordant_count_below_the_significance_floor() -> None:
+    """Fewer than six flips cannot reach alpha however they are arranged.
+
+    "Not significant" then describes the dataset, not the change, and a report
+    that did not separate the two would let an invisible regression read as a
+    measured absence of one.
+    """
+    result = mcnemar(both_pass=84, newly_broken=4, newly_fixed=0, both_fail=8)
+    assert result.underpowered is True
+    assert result.significant is False
+    assert result.min_flips_for_significance == 6
+
+    detectable = mcnemar(both_pass=82, newly_broken=6, newly_fixed=0, both_fail=8)
+    assert detectable.underpowered is False
+    assert detectable.significant is True
+
+
+def test_mcnemar_rejects_an_impossible_table() -> None:
+    with pytest.raises(ValueError, match="negative"):
+        mcnemar(both_pass=10, newly_broken=-1, newly_fixed=0, both_fail=0)
+    with pytest.raises(ValueError, match="zero pairs"):
+        mcnemar(both_pass=0, newly_broken=0, newly_fixed=0, both_fail=0)
+
+
+def test_paired_bootstrap_resamples_pairs_rather_than_values() -> None:
+    """A constant difference must give a zero-width interval.
+
+    This is the test that pins the pairing. Every case moved by exactly +1, so
+    there is no uncertainty about the mean difference at all. Resampling the
+    two arrays independently would reintroduce the between-case spread - these
+    scores range over four points - and report a wide interval around a
+    quantity that is known exactly.
+    """
+    baseline = [1.0, 2.0, 3.0, 4.0, 5.0]
+    candidate = [2.0, 3.0, 4.0, 5.0, 6.0]
+    result = paired_bootstrap_difference(baseline, candidate)
+    assert result.mean_difference == pytest.approx(1.0)
+    assert result.ci_low == pytest.approx(1.0)
+    assert result.ci_high == pytest.approx(1.0)
+    assert result.excludes_zero is True
+
+
+def test_paired_bootstrap_defaults_to_ten_thousand_resamples() -> None:
+    result = paired_bootstrap_difference([4.0, 5.0, 3.0], [5.0, 5.0, 4.0])
+    assert result.resamples == BOOTSTRAP_RESAMPLES
+    assert result.resamples == 10_000
+    assert result.confidence == 0.95
+
+
+def test_paired_bootstrap_is_reproducible_for_a_seed() -> None:
+    """An interval that moves when recomputed cannot be quoted in a report."""
+    baseline = [4.0, 5.0, 5.0, 4.0, 3.0, 5.0, 4.0, 5.0]
+    candidate = [4.0, 4.0, 5.0, 5.0, 3.0, 4.0, 4.0, 5.0]
+    first = paired_bootstrap_difference(baseline, candidate, seed=7)
+    again = paired_bootstrap_difference(baseline, candidate, seed=7)
+    assert (first.ci_low, first.ci_high) == (again.ci_low, again.ci_high)
+
+
+def test_paired_bootstrap_reports_an_effect_beside_its_p_value() -> None:
+    """Both numbers, always. Either alone can describe the wrong conclusion.
+
+    The differences have to vary for a standardised effect to exist at all -
+    a uniform shift has no spread to divide by - so this sample degrades some
+    cases and leaves others alone, which is also what a real prompt edit does.
+    """
+    baseline = [5.0, 5.0, 5.0, 4.0, 4.0, 4.0, 5.0, 5.0, 4.0, 5.0]
+    candidate = [4.0, 5.0, 3.0, 4.0, 3.0, 4.0, 4.0, 5.0, 4.0, 4.0]
+    result = paired_bootstrap_difference(baseline, candidate)
+    assert result.baseline_mean == pytest.approx(4.6)
+    assert result.candidate_mean == pytest.approx(4.0)
+    assert result.mean_difference == pytest.approx(-0.6)
+    assert result.standardised_effect is not None
+    assert result.standardised_effect < 0
+    assert result.p_value < 0.05
+    assert result.excludes_zero is True
+
+
+def test_paired_bootstrap_standardised_effect_is_undefined_without_spread() -> None:
+    """d_z divides by the spread of the differences, and there isn't one."""
+    result = paired_bootstrap_difference([4.0, 4.0, 4.0], [4.0, 4.0, 4.0])
+    assert result.mean_difference == 0.0
+    assert result.sd_of_differences == 0.0
+    assert result.standardised_effect is None
+    assert result.note is not None
+    assert result.excludes_zero is False
+
+
+def test_paired_bootstrap_refuses_an_unaligned_pair() -> None:
+    with pytest.raises(ValueError, match="same length"):
+        paired_bootstrap_difference([1.0, 2.0], [1.0])
+    with pytest.raises(ValueError, match="empty"):
+        paired_bootstrap_difference([], [])

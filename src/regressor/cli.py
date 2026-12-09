@@ -24,7 +24,7 @@ a judged regression invisible.
 import argparse
 import asyncio
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -36,6 +36,16 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 from regressor import __version__
+from regressor.baseline import (
+    BASELINE_RELPATH,
+    BaselineError,
+    BaselinePointer,
+    assert_promotable,
+    default_baseline_path,
+    git_user_name,
+    load_pointer,
+    promote,
+)
 from regressor.calibration import (
     REPORT_RELPATH,
     SCORE_CATEGORIES,
@@ -67,6 +77,7 @@ from regressor.calibration import (
 from regressor.calibration import (
     utc_now_iso as calibration_now,
 )
+from regressor.compare import ComparisonError, compare_runs
 from regressor.contracts import CATEGORIES, Category, PromptConfig
 from regressor.dataset import (
     DIFFICULTIES,
@@ -1405,6 +1416,203 @@ def _label(args: argparse.Namespace) -> int:
 # --- entry point ------------------------------------------------------------
 
 
+# --- baseline pointer -------------------------------------------------------
+#
+# Reading the pointer and moving it are separate commands on purpose. A single
+# command that shows the baseline when given no argument and overwrites it when
+# given one puts a destructive action one typo away from an informational one.
+
+
+def _baseline_path(args: argparse.Namespace) -> Path:
+    return args.baseline if args.baseline is not None else default_baseline_path()
+
+
+def _pointer_panel(pointer: BaselinePointer, *, title: str) -> Panel:
+    lines = [
+        f"[bold]{pointer.run_id}[/bold]",
+        f"prompt     {pointer.prompt_id}  [dim]{pointer.prompt_hash[:12]}[/dim]",
+        f"model      {pointer.model_snapshot}",
+        f"judge      {pointer.judge_snapshot or '[dim]none - tier 1 only[/dim]'}",
+        f"rubric     [dim]{(pointer.rubric_hash or 'none')[:12]}[/dim]",
+        f"dataset    [dim]{pointer.dataset_hash[:12]}[/dim]",
+        f"git        {pointer.git_sha or '[dim]unknown[/dim]'}",
+        f"promoted   {pointer.promoted_at} by {pointer.promoted_by}",
+    ]
+    if pointer.note:
+        lines.append(f"note       {pointer.note}")
+    return Panel("\n".join(lines), title=title, title_align="left")
+
+
+def _baseline(args: argparse.Namespace) -> int:
+    """Show the pinned baseline, or say that nothing is pinned."""
+    path = _baseline_path(args)
+    pointer = load_pointer(path)
+    console.rule("[bold]baseline[/bold]")
+    if pointer is None:
+        console.print(
+            f"[yellow]No baseline is pinned ({path} does not exist).[/yellow]\n"
+            f"[dim]Promote a run deliberately with `regressor promote <run_id>`. There is no "
+            f"automatic baseline: one that moved on its own could not tell a regression from "
+            f"a ratchet.[/dim]"
+        )
+        return 0
+    console.print(_pointer_panel(pointer, title=f"pinned in {path}"))
+
+    with open_store(args.db) as store:
+        record = store.fetch_run(pointer.run_id)
+        if record is None:
+            console.print(
+                "[yellow]This run is not in the local run log.[/yellow] [dim]Expected on a "
+                "fresh clone: the pointer is committed and the log is not. Re-run the pinned "
+                "configuration and promote the result, or point --db at the log that holds "
+                "it.[/dim]"
+            )
+            return 0
+        drift = pointer.disagreements(record)
+        if drift:
+            console.print("[bold red]The pointer disagrees with the log:[/bold red]")
+            for item in drift:
+                console.print(f"  {item}")
+            return 1
+        _print_grader_tables(store, record)
+    return 0
+
+
+def _print_grader_tables(store: Store, record: RunRecord) -> None:
+    """Aggregates for one run, recomputed from its rows."""
+    table = Table(title="scores, recomputed from rows", title_justify="left", header_style="bold")
+    table.add_column("grader")
+    table.add_column("tier", justify="right")
+    table.add_column("n", justify="right")
+    table.add_column("value", justify="right")
+    for aggregate in store.aggregate(record.run_id):
+        spec_for = REGISTRY.get(aggregate.grader_name)
+        if spec_for is None or spec_for.kind != "quality":
+            continue
+        value = (
+            f"{aggregate.pass_rate * 100:.1f}%"
+            if spec_for.unit == "ratio"
+            else f"{aggregate.mean_score:.2f} / 5"
+        )
+        table.add_row(aggregate.grader_name, str(spec_for.tier), str(aggregate.n), value)
+    console.print(table)
+
+
+def _promotion_delta(store: Store, outgoing: str, incoming: str) -> None:
+    """What the promoter is accepting, measured rather than asserted.
+
+    This is the whole reason `promote` is interactive. "Deliberate" means the
+    person saw the tier-1 and tier-2 movement they are about to make
+    production; a confirmation prompt with no numbers behind it is a formality.
+    """
+    try:
+        comparison = compare_runs(store, baseline_id=outgoing, candidate_id=incoming)
+    except ComparisonError as exc:
+        console.print(f"[yellow]No comparison against the outgoing baseline: {exc}[/yellow]")
+        return
+
+    for item in comparison.category:
+        result = item.result
+        console.print(
+            f"  tier {item.tier} {item.grader_name}: "
+            f"{result.baseline_pass_rate * 100:.1f}% -> {result.candidate_pass_rate * 100:.1f}% "
+            f"([bold]{result.delta_pass_rate * 100:+.1f}pp[/bold], "
+            f"{result.delta_cases:+d} case(s)), "
+            f"b={result.newly_broken} c={result.newly_fixed}, p={result.p_value:.4f}"
+        )
+        if result.discordant == 0:
+            console.print("    [dim]no case changed verdict.[/dim]")
+        elif result.underpowered:
+            # "Underpowered" and "nothing moved" are different findings and the
+            # phrasing has to keep them apart: zero flips is not a dataset that
+            # was too small to see a change, it is the absence of one.
+            console.print(
+                f"    [dim]{result.discordant} discordant pair(s): fewer than the "
+                f"{result.min_flips_for_significance} needed to reach significance at "
+                f"all, so 'not significant' describes the dataset here, not the "
+                f"change.[/dim]"
+            )
+        if item.newly_broken:
+            console.print(f"    [yellow]newly broken: {', '.join(item.newly_broken)}[/yellow]")
+
+    summary = comparison.summary
+    if summary is not None and summary.result is not None:
+        tier2 = summary.result
+        console.print(
+            f"  tier {summary.tier} {summary.grader_name}: "
+            f"{tier2.baseline_mean:.2f} -> {tier2.candidate_mean:.2f} "
+            f"([bold]{tier2.mean_difference:+.3f}[/bold] points, 95% CI "
+            f"[{tier2.ci_low:+.3f}, {tier2.ci_high:+.3f}]), "
+            f"{summary.cases_worse} worse / {summary.cases_better} better"
+        )
+    elif summary is not None and summary.absent_reason is not None:
+        console.print(f"  [dim]tier 2: {summary.absent_reason}[/dim]")
+
+    for caveat in comparison.caveats:
+        console.print(f"  [yellow]{caveat.code}:[/yellow] [dim]{caveat.message}[/dim]")
+
+
+def _promote(args: argparse.Namespace) -> int:
+    """Move the baseline pointer, deliberately and with attribution."""
+    path = _baseline_path(args)
+    current = load_pointer(path)
+
+    with open_store(args.db) as store:
+        record = assert_promotable(store, args.run_id)
+
+        if current is not None and current.run_id == record.run_id:
+            console.print(
+                f"[green]{record.run_id} is already the pinned baseline.[/green] "
+                f"[dim]Nothing was written.[/dim]"
+            )
+            return 0
+
+        console.rule("[bold]promote[/bold]")
+        if current is None:
+            console.print(
+                "[dim]Nothing is pinned yet, so there is no outgoing baseline to compare "
+                "against.[/dim]\n"
+            )
+        else:
+            console.print(_pointer_panel(current, title="outgoing"))
+        console.print(
+            _pointer_panel(
+                BaselinePointer.from_run(record, promoted_by="(pending)"), title="incoming"
+            )
+        )
+
+        if current is not None:
+            console.print("[bold]what this promotion accepts[/bold]")
+            _promotion_delta(store, current.run_id, record.run_id)
+            console.print()
+
+        promoted_by = args.by or git_user_name() or ""
+        if not promoted_by:
+            promoted_by = Prompt.ask("[bold]promoted_by[/bold]")
+        note = args.note
+        if note is None and not args.yes:
+            note = _ask_optional("note", "blank for none")
+
+        if not args.yes and not Confirm.ask(f"pin {record.run_id} as production?", default=False):
+            console.print("[yellow]Nothing was written.[/yellow]")
+            return 1
+
+        pointer = promote(
+            store,
+            record.run_id,
+            path=path,
+            promoted_by=promoted_by,
+            note=note,
+        )
+
+    console.print(f"[bold green]Pinned {pointer.run_id} in {path}.[/bold green]")
+    console.print(
+        "[dim]Commit this file: the pointer is the reviewable record of what production "
+        "is, and it is only useful to anyone else once it is pushed.[/dim]"
+    )
+    return 0
+
+
 def _add_report_flag(target: argparse.ArgumentParser) -> None:
     target.add_argument(
         "--report",
@@ -1662,6 +1870,39 @@ def _add_label_command(subparsers: "argparse._SubParsersAction[argparse.Argument
     _add_calibration_dir_flag(label_parser)
 
 
+def _add_baseline_commands(
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
+    show = subparsers.add_parser("baseline", help="show the pinned production baseline")
+    _add_db_flag(show)
+    _add_baseline_flag(show)
+
+    promote_parser = subparsers.add_parser(
+        "promote", help="pin a run as the production baseline (never automatic)"
+    )
+    promote_parser.add_argument("run_id", help="the run to pin")
+    promote_parser.add_argument(
+        "--by", default=None, help="who is promoting (default: git config user.name)"
+    )
+    promote_parser.add_argument("--note", default=None, help="why this run is being promoted")
+    promote_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="skip the confirmation prompt - for scripts, not for people",
+    )
+    _add_db_flag(promote_parser)
+    _add_baseline_flag(promote_parser)
+
+
+def _add_baseline_flag(target: argparse.ArgumentParser) -> None:
+    target.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help=f"baseline pointer file (default: ./{BASELINE_RELPATH.as_posix()})",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="regressor", description=__doc__)
     parser.add_argument(
@@ -1680,6 +1921,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_run_command(subparsers)
     _add_calibrate_commands(subparsers)
     _add_label_command(subparsers)
+    _add_baseline_commands(subparsers)
     return parser
 
 
@@ -1692,9 +1934,11 @@ def _print_status() -> None:
     console.print("  regressor calibrate judge|annotators       check the graders")
     console.print("  regressor calibrate noise-floor|mde        check the sensitivity")
     console.print("  regressor label                            score summaries by hand")
+    console.print("  regressor baseline                         show the pinned baseline")
+    console.print("  regressor promote <run_id>                 pin a run as production")
     console.print(
-        "\n[dim]Baseline comparison, the run report and Slack alerting arrive in a "
-        "later session.[/dim]"
+        "\n[dim]The run report and Slack alerting arrive in a later session. Promotion is "
+        "never automatic: the pointer moves only when a person runs `promote`.[/dim]"
     )
 
 
@@ -1756,17 +2000,25 @@ def _dispatch_calibrate(args: argparse.Namespace) -> int:
     return 2
 
 
+# A table rather than a chain of ifs: the top level now has six verbs, and a
+# chain long enough to trip the return-count lint is also long enough that a
+# missing branch stops being obvious.
+_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "dataset": _dispatch_dataset,
+    "run": _run,
+    "calibrate": _dispatch_calibrate,
+    "label": _label,
+    "baseline": _baseline,
+    "promote": _promote,
+}
+
+
 def _dispatch(args: argparse.Namespace) -> int:
-    if args.command == "dataset":
-        return _dispatch_dataset(args)
-    if args.command == "run":
-        return _run(args)
-    if args.command == "calibrate":
-        return _dispatch_calibrate(args)
-    if args.command == "label":
-        return _label(args)
-    console.print(f"[red]Unknown command {args.command!r}[/red]")
-    return 2
+    handler = _COMMANDS.get(args.command)
+    if handler is None:
+        console.print(f"[red]Unknown command {args.command!r}[/red]")
+        return 2
+    return handler(args)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1778,7 +2030,15 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return _dispatch(args)
-    except (DatasetError, CalibrationError, PromptError, PricingError, RunnerError) as exc:
+    except (
+        DatasetError,
+        CalibrationError,
+        PromptError,
+        PricingError,
+        RunnerError,
+        BaselineError,
+        ComparisonError,
+    ) as exc:
         # Every one of these means an input was wrong - a missing prompt file, an
         # unpriced model under a ceiling, a run id that is not there. They are
         # reported identically because the user's next move is the same: fix the
