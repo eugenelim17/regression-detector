@@ -45,6 +45,7 @@ from regressor.baseline import (
     git_user_name,
     load_pointer,
     promote,
+    resolve_baseline,
 )
 from regressor.calibration import (
     REPORT_RELPATH,
@@ -77,7 +78,12 @@ from regressor.calibration import (
 from regressor.calibration import (
     utc_now_iso as calibration_now,
 )
-from regressor.compare import ComparisonError, compare_runs
+from regressor.compare import (
+    GRADER_CATEGORY,
+    Comparison,
+    ComparisonError,
+    compare_runs,
+)
 from regressor.contracts import CATEGORIES, Category, PromptConfig
 from regressor.dataset import (
     DIFFICULTIES,
@@ -109,7 +115,8 @@ from regressor.runner import (
     estimate_run_cost_usd,
     run_eval,
 )
-from regressor.stats import ALPHA, POWER
+from regressor.slices import SliceAnalysis, analyse_slices
+from regressor.stats import ALPHA, FDR_ALPHA, MIN_SLICE_N, POWER
 from regressor.store import (
     DEFAULT_DB_RELPATH,
     KIND_EVAL,
@@ -1416,6 +1423,211 @@ def _label(args: argparse.Namespace) -> int:
 # --- entry point ------------------------------------------------------------
 
 
+# --- compare ----------------------------------------------------------------
+#
+# This command reports and does not decide. It prints effects beside p-values,
+# the measured thresholds they should be read against, and every reason a
+# number here might not mean what it looks like - and then exits 0 either way.
+# Turning a delta into a build failure needs a policy, and a policy invented
+# at render time is exactly the threshold-by-feel the two-tier rule forbids.
+
+
+def _print_caveats(comparison: Comparison) -> None:
+    if not comparison.caveats:
+        return
+    for caveat in comparison.caveats:
+        colour = "bold red" if caveat.blocking else "yellow"
+        scope = "" if caveat.scope == "both" else f" [{caveat.scope}]"
+        console.print(f"[{colour}]{caveat.code}{scope}:[/{colour}] [dim]{caveat.message}[/dim]")
+    console.print()
+
+
+def _print_overall(comparison: Comparison) -> None:
+    thresholds = comparison.thresholds
+    for item in comparison.category:
+        result = item.result
+        console.print(
+            f"[bold]tier {item.tier} - {item.grader_name}[/bold] "
+            f"({result.test}, n={result.n_pairs})"
+        )
+        console.print(
+            f"  {result.baseline_pass_rate * 100:.1f}% -> "
+            f"{result.candidate_pass_rate * 100:.1f}%   effect "
+            f"[bold]{result.delta_pass_rate * 100:+.2f}pp[/bold] "
+            f"({result.delta_cases:+d} case(s))   p={result.p_value:.4f}"
+        )
+        console.print(
+            f"  discordant: b={result.newly_broken} newly broken, "
+            f"c={result.newly_fixed} newly fixed "
+            f"(rate {result.discordant_rate:.4f}, measured from this pair)"
+        )
+        if result.discordant == 0:
+            console.print("  [dim]no case changed verdict.[/dim]")
+        elif result.underpowered:
+            console.print(
+                f"  [yellow]{result.discordant} discordant pair(s): fewer than the "
+                f"{result.min_flips_for_significance} needed to reach significance at "
+                f"all.[/yellow]"
+            )
+        if item.newly_broken:
+            console.print(f"  [yellow]newly broken:[/yellow] {', '.join(item.newly_broken)}")
+        if item.remeasured_mde is not None and item.remeasured_mde.note:
+            console.print(f"  [dim]{item.remeasured_mde.note}[/dim]")
+        if item.grader_name == GRADER_CATEGORY and thresholds.tier1_noise_span is not None:
+            inside = comparison.exceeds_tier1_noise() is False
+            verdict = "inside" if inside else "outside"
+            console.print(
+                f"  [dim]measured noise floor spans "
+                f"{thresholds.tier1_noise_span * 100:.2f}pp: this effect is {verdict} "
+                f"it.[/dim]"
+            )
+        console.print()
+
+    summary = comparison.summary
+    if summary is None:
+        return
+    if summary.result is None:
+        console.print(f"[bold]tier {summary.tier} - {summary.grader_name}[/bold]")
+        console.print(f"  [yellow]not compared: {summary.absent_reason}[/yellow]\n")
+        return
+    tier2 = summary.result
+    console.print(
+        f"[bold]tier {summary.tier} - {summary.grader_name}[/bold] "
+        f"(paired bootstrap, {tier2.resamples:,} resamples, n={tier2.n})"
+    )
+    console.print(
+        f"  {tier2.baseline_mean:.3f} -> {tier2.candidate_mean:.3f}   effect "
+        f"[bold]{tier2.mean_difference:+.3f}[/bold] points   "
+        f"{tier2.confidence:.0%} CI [{tier2.ci_low:+.3f}, {tier2.ci_high:+.3f}]   "
+        f"p={tier2.p_value:.4f}"
+    )
+    console.print(f"  {summary.cases_worse} case(s) worse, {summary.cases_better} better")
+    if summary.largest_drops:
+        drops = ", ".join(f"{name} {delta:+.1f}" for name, delta in summary.largest_drops)
+        console.print(f"  [yellow]largest drops:[/yellow] {drops}")
+    if comparison.thresholds.tier2_noise_span is not None:
+        inside = comparison.exceeds_tier2_noise() is False
+        console.print(
+            f"  [dim]judge's own run-to-run span is "
+            f"{comparison.thresholds.tier2_noise_span:.3f} points: this effect is "
+            f"{'inside' if inside else 'outside'} it.[/dim]"
+        )
+    console.print()
+
+
+def _print_slice_tier(analysis: SliceAnalysis, tier: int, unit: str) -> None:
+    rows = [
+        (outcome, item) for outcome in analysis.outcomes if (item := outcome.tier(tier)) is not None
+    ]
+    if not any(item.tested for _, item in rows):
+        console.print(f"[dim]tier {tier}: no slice could be tested.[/dim]\n")
+        return
+    correction = analysis.tier1_correction if tier == 1 else analysis.tier2_correction
+    table = Table(
+        title=f"tier {tier} by slice - Benjamini-Hochberg across {correction.m} hypothesis(es)",
+        title_justify="left",
+        header_style="bold",
+    )
+    table.add_column("slice")
+    table.add_column("n", justify="right")
+    table.add_column(f"effect ({unit})", justify="right")
+    table.add_column("p", justify="right")
+    table.add_column("q", justify="right")
+    table.add_column("")
+    for outcome, item in rows:
+        name = outcome.hypothesis.name
+        if outcome.hypothesis.aliases:
+            name += f" [dim](= {', '.join(outcome.hypothesis.aliases)})[/dim]"
+        if not item.tested:
+            table.add_row(name, str(item.n), "-", "-", "-", "[dim]not tested[/dim]")
+            continue
+        flags = []
+        if item.underpowered_by_size:
+            flags.append(f"[bold red]n<{analysis.min_n}[/bold red]")
+        if item.underpowered_by_flips:
+            flags.append("[yellow]few flips[/yellow]")
+        if item.q_value is not None and item.q_value <= analysis.fdr_alpha:
+            flags.append("[bold]SIGNIFICANT[/bold]")
+        effect = "-" if item.effect is None else f"{item.effect:+.3f}"
+        table.add_row(
+            name,
+            str(item.n),
+            effect,
+            f"{item.p_value:.4f}" if item.p_value is not None else "-",
+            f"{item.q_value:.4f}" if item.q_value is not None else "-",
+            " ".join(flags),
+        )
+    console.print(table)
+
+
+def _print_slice_warnings(analysis: SliceAnalysis) -> None:
+    messages = analysis.warnings()
+    if not messages:
+        return
+    console.print()
+    underpowered = [item for item in messages if "UNDERPOWERED" in item]
+    other = [item for item in messages if "UNDERPOWERED" not in item]
+    for message in underpowered:
+        console.print(Panel(message, title="[bold red]UNDERPOWERED[/bold red]", border_style="red"))
+    for message in other:
+        console.print(f"[yellow]note:[/yellow] [dim]{message}[/dim]")
+
+
+def _compare(args: argparse.Namespace) -> int:
+    report = load_report(_report_path(args))
+    with open_store(args.db) as store:
+        baseline_id = args.baseline_run
+        if baseline_id is None:
+            baseline_id = resolve_baseline(store, _baseline_path(args)).run_id
+        comparison = compare_runs(
+            store,
+            baseline_id=baseline_id,
+            candidate_id=args.candidate,
+            report=report,
+            alpha=args.alpha,
+            power=args.power,
+        )
+        analysis = None
+        if not args.no_slices:
+            examples = _select_examples(args.data_dir, args.split, args.limit)
+            analysis = analyse_slices(
+                store,
+                baseline_id=baseline_id,
+                candidate_id=args.candidate,
+                examples=examples,
+                alpha=args.alpha,
+                power=args.power,
+                fdr_alpha=args.fdr,
+                min_n=args.min_slice_n,
+            )
+
+    console.rule("[bold]comparison[/bold]")
+    console.print(
+        f"[dim]baseline {baseline_id}\ncandidate {args.candidate}\n"
+        f"alpha={args.alpha}, power={args.power:.0%}. Tiers reported separately, in their "
+        f"own units.[/dim]\n"
+    )
+    _print_caveats(comparison)
+    _print_overall(comparison)
+
+    for absent in comparison.thresholds.absent:
+        console.print(f"[yellow]no threshold:[/yellow] [dim]{absent}[/dim]")
+
+    if analysis is not None:
+        console.rule("[bold]by slice[/bold]")
+        _print_slice_tier(analysis, 1, "pp")
+        console.print()
+        _print_slice_tier(analysis, 2, "points")
+        _print_slice_warnings(analysis)
+
+    console.print(
+        "\n[dim]Reported, not decided: this command exits 0 whatever it found. A build "
+        "verdict needs a policy, and a threshold inside a tier's MDE cannot tell a "
+        "regression from the instrument.[/dim]"
+    )
+    return 0
+
+
 # --- baseline pointer -------------------------------------------------------
 #
 # Reading the pointer and moving it are separate commands on purpose. A single
@@ -1870,6 +2082,47 @@ def _add_label_command(subparsers: "argparse._SubParsersAction[argparse.Argument
     _add_calibration_dir_flag(label_parser)
 
 
+def _add_compare_command(
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
+    parser = subparsers.add_parser(
+        "compare", help="paired comparison of a candidate run against the baseline"
+    )
+    parser.add_argument("candidate", help="the candidate run id")
+    parser.add_argument(
+        "--baseline-run",
+        default=None,
+        help="compare against this run instead of the pinned baseline",
+    )
+    parser.add_argument(
+        "--split",
+        choices=("dev", "holdout", "all"),
+        default="dev",
+        help="which cases define the slices",
+    )
+    parser.add_argument("--limit", type=int, default=None, help="first N cases only")
+    parser.add_argument(
+        "--alpha", type=float, default=ALPHA, help="significance level for each test"
+    )
+    parser.add_argument("--power", type=float, default=POWER, help="power target for the MDE")
+    parser.add_argument(
+        "--fdr",
+        type=float,
+        default=FDR_ALPHA,
+        help="false discovery rate for the across-slice correction",
+    )
+    parser.add_argument(
+        "--min-slice-n",
+        type=int,
+        default=MIN_SLICE_N,
+        help="below this many paired cases a slice is flagged underpowered",
+    )
+    parser.add_argument("--no-slices", action="store_true", help="whole-dataset comparison only")
+    _add_db_flag(parser)
+    _add_report_flag(parser)
+    _add_baseline_flag(parser)
+
+
 def _add_baseline_commands(
     subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
 ) -> None:
@@ -1922,6 +2175,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_calibrate_commands(subparsers)
     _add_label_command(subparsers)
     _add_baseline_commands(subparsers)
+    _add_compare_command(subparsers)
     return parser
 
 
@@ -2010,6 +2264,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "label": _label,
     "baseline": _baseline,
     "promote": _promote,
+    "compare": _compare,
 }
 
 

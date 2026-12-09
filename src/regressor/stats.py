@@ -1000,3 +1000,85 @@ def paired_bootstrap_difference(
         p_value=p_value,
         note=note,
     )
+
+
+# --- multiple comparisons ---------------------------------------------------
+
+# Slice-level questions are screening questions: the point is to find where to
+# look next, so controlling the *proportion* of false leads is the right trade
+# rather than controlling the chance of any single one. Bonferroni would hold
+# the family-wise error rate instead and, across a dozen slices on 96 cases,
+# would leave nothing detectable at all.
+FDR_ALPHA = 0.05
+
+# Below this many cases a slice result is reported but not concluded from.
+# It is a floor on interpretation, not on arithmetic - the tests still run,
+# because an effect that is visible at n = 9 is worth seeing even when it
+# cannot be trusted, as long as nothing downstream treats it as a finding.
+MIN_SLICE_N = 20
+
+
+@dataclass(frozen=True)
+class FdrCorrection:
+    """Benjamini-Hochberg adjusted p-values, in the input's own order.
+
+    `q_values` are adjusted p-values: the smallest FDR at which each
+    hypothesis would be called significant. They are monotone in the raw
+    p-values by construction - a step-up procedure that produced a larger q
+    for a smaller p would be reporting an ordering the data does not support.
+    """
+
+    p_values: tuple[float, ...]
+    q_values: tuple[float, ...]
+    alpha: float
+
+    @property
+    def m(self) -> int:
+        """How many hypotheses were corrected across."""
+        return len(self.p_values)
+
+    @property
+    def rejected(self) -> tuple[bool, ...]:
+        return tuple(q <= self.alpha for q in self.q_values)
+
+    @property
+    def any_rejected(self) -> bool:
+        return any(self.rejected)
+
+
+def benjamini_hochberg(p_values: Sequence[float], *, alpha: float = FDR_ALPHA) -> FdrCorrection:
+    """Benjamini-Hochberg step-up adjusted p-values.
+
+    Each raw p is scaled by `m / rank`, then made monotone by taking a running
+    minimum from the largest p downwards, then clipped at 1. The running
+    minimum is the part that is easy to omit and wrong to: without it a
+    hypothesis can receive a larger adjusted value than one with a bigger raw
+    p, which inverts the ordering the procedure exists to respect.
+
+    The caller decides what goes into one family, and that decision matters
+    more than this arithmetic. Two hypotheses over the same rows are one
+    hypothesis counted twice; the two tiers are different quantities on
+    different scales and do not belong in one family at all.
+    """
+    if not p_values:
+        return FdrCorrection(p_values=(), q_values=(), alpha=alpha)
+    if any(not 0.0 <= p <= 1.0 for p in p_values):
+        raise ValueError(f"p-values must lie in [0, 1], got {tuple(p_values)}")
+
+    raw = np.asarray(p_values, dtype=float)
+    count = raw.size
+    order = np.argsort(raw, kind="stable")
+    ranked = raw[order]
+
+    scaled = ranked * count / np.arange(1, count + 1)
+    # Running minimum from the largest p downwards, then back again.
+    monotone = np.minimum.accumulate(scaled[::-1])[::-1]
+    adjusted = np.clip(monotone, 0.0, 1.0)
+
+    restored = np.empty_like(adjusted)
+    restored[order] = adjusted
+    return FdrCorrection(
+        p_values=tuple(float(value) for value in raw),
+        q_values=tuple(float(value) for value in restored),
+        alpha=alpha,
+    )
