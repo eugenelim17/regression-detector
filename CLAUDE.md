@@ -462,12 +462,41 @@ all, because a noise repeat happened to end on the unlucky answer for
 would make the judge look perfectly deterministic, which is the quantity being
 measured; writing lets the instrument modify what it is measuring.
 
+Session 5 human portion complete: all four instruments are measured, and the
+numbers are in the README. The judge agrees with a human labeller at a
+quadratic-weighted kappa of 0.573 over 41 blind labels, the second annotator at
+0.672 over 30 cases, the tier-1 noise floor spans 2.1 points over ten judged
+repeats and the tier-2 floor 0.12, and the MDEs are 13.2 points and 0.314
+rubric points.
+
+Two of those carry decisions that later work must not quietly reverse. The
+judge rubric was deliberately **not** revised despite kappa landing under the
+0.60 the plan pre-committed to, because the confusion matrix shows symmetric
+scatter rather than a judge misreading the scale - five cases high, five low,
+mean difference -0.02, forty of forty-one within one point - and because both
+raters concentrated their scores in {4, 5}, which depresses kappa mechanically
+by shrinking the chance baseline. A rubric edit resets the tier-2 baseline and
+invalidates all 41 labels, so it is not a free response to a number. Revisit
+the rubric when the matrix shows a consistent sign, not when the coefficient
+looks low. And the annotator figure is not a sample: `add --secondary` offers
+ids in order, so the overlap is the contiguous block gold_0002-gold_0031 with
+no `account` cases in it, and that category's ground truth is still unverified.
+
+A calibration target must be an eval run, and `_resolve_run` enforces that
+alongside `Store.latest_complete_run`. Judging the noise floor is what exposed
+the gap: while repeats ran `--no-judge` their NULL judge_snapshot hid them, and
+ten judged repeats made them selectable newest-first, so the MDE took its
+baseline from one arbitrary draw of the span it had just measured and
+`calibrate judge` would have matched 25 of 41 labels - silently discarding
+sixteen as fingerprint mismatches and recomputing the coefficient on the
+survivors. Human labels cost hours and cannot be regenerated; anything that
+selects a run to compare them against excludes `kind = 'calibration'` and
+NULL-kind legacy rows.
+
 **Not implemented yet**: baseline storage and comparison, the run report, and
 Slack alerting. Runs are recorded with everything a comparison needs, and the
 calibration now says what a comparison would have to clear, but nothing yet
 reads two runs, measures the discordant rate between them, or decides that a
-delta is a regression. Two calibrations are still `unmeasured` by state rather
-than by omission: the secondary annotation file is empty, so the ground truth's
-own reproducibility is unknown and bounds every tier-1 claim; and no human
-summary labels have been written, so the judge has never been checked against a
-person.
+delta is a regression. The one calibration still missing is a human-human
+baseline on summary quality: the 0.672 above is category agreement, so it is
+unknown whether 0.573 sits below human parity or at it.

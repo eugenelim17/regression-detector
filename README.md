@@ -16,8 +16,12 @@ git config core.hooksPath .githooks    # enable the secret-scanning pre-commit h
 uv run pytest
 ```
 
-Status: golden dataset authored and locked. Graders, baseline comparison, the
-run report and Slack alerting are not implemented yet.
+Status: golden dataset authored and locked; evaluation engine and calibration
+toolkit built and measured. Baseline comparison, the run report and Slack
+alerting are not implemented yet — runs are recorded with everything a
+comparison needs, and the calibration below says what a comparison would have
+to clear, but nothing yet reads two runs and decides that a delta is a
+regression.
 
 ## The golden dataset
 
@@ -105,8 +109,10 @@ noise floor rather than asserted here.
 
 ### Known limitations
 
-- **Single annotator.** Inter-annotator agreement was not measured.
-  `data/golden/annotations_secondary.jsonl` is the file for it and is empty.
+- **Effectively single-annotator.** A second annotator has since labelled 30
+  of the 120 cases (κ = 0.672, see below), but the overlap contains no
+  `account` cases at all, so that category's ground truth is unverified. The
+  other 90 cases rest on one person's judgement.
 - **One author's prose.** The situations are 120 different real people's; the
   sentences are one person's. Register and vocabulary are less varied than a
   real support inbox.
@@ -137,3 +143,117 @@ python tools/build_golden.py "docs/pass3-labels.csv"      # emails + labels -> d
 python tools/merge_summaries.py "docs/pass3-summaries.csv" # adds the 50 reference summaries
 regressor dataset validate
 ```
+
+## Calibrating the instruments
+
+A threshold is only defensible if the apparatus that produced the number has
+itself been measured. Four commands do that, and all four merge into
+`reports/calibration.json` — the one generated file that is committed, because
+it records properties of the instruments rather than the outcome of any
+particular run.
+
+```bash
+uv run regressor label                     # score summaries by hand, judge hidden
+uv run regressor calibrate judge           # judge vs. human, on summary quality
+uv run regressor calibrate annotators      # human vs. human, on category
+uv run regressor calibrate noise-floor --prompt v1_baseline --runs 10 --budget-usd 1.50
+uv run regressor calibrate mde
+```
+
+| instrument | measured | |
+|---|---|---|
+| **judge vs. human** | quadratic κ **0.573**, 95% CI [0.326, 0.784] | n=41 · 75.6% exact · 97.6% within one point |
+| **annotator vs. annotator** | κ **0.672**, 95% CI [0.394, 0.893] | n=30 · 83.3% raw · category only |
+| **tier-1 noise floor** | 86.9% ± 0.7%, span **2.1 pp** | 10 repeats, cache forced off |
+| **tier-2 noise floor** | 4.51 / 5 ± 0.04, span **0.12** | same repeats, 41 judged cases |
+| **tier-1 MDE** | **13.2 pp** (≈ 12.7 of 96 cases) | exact McNemar, α 0.05, power 80% |
+| **tier-2 MDE** | **0.314** rubric points | paired bootstrap, judge drift included |
+
+Kappa is quadratic-weighted for the judge, because a 1–5 rubric score is
+ordinal and being one point out is not the same mistake as being four out, and
+unweighted for the annotators, because categories are nominal. The
+Landis & Koch bands the commands print are a reporting convention, not a
+decision rule. The ten judged repeats cost $0.91.
+
+### Why κ = 0.573 did not trigger a rubric rewrite
+
+The plan pre-committed to revising the judge rubric if quadratic-weighted kappa
+came in under 0.60. It came in at 0.573. The rubric was left alone, and the
+reasoning is recorded here because the decision is worth more than the
+coefficient.
+
+**The disagreement is symmetric.** Five summaries were scored higher by the
+judge and five lower, the mean difference is −0.02 points, 40 of 41 agree
+within one point, and the single exception (`gold_0029`) is off by two. Kappa
+cannot distinguish a judge that reads the scale differently from the labeller —
+a rubric problem, and fixable by rewriting the rubric — from one that scatters
+evenly around the labeller, which is noise and is not fixable that way. The
+confusion matrix can, and it says noise. That is why the matrix is recorded
+alongside the coefficient rather than summarised into it.
+
+**The coefficient is also mechanically depressed.** Kappa divides observed
+disagreement by what chance would produce *given the observed marginals*, and
+almost every score sits in two adjacent categories: the labeller put 39 of 41
+in {4, 5} and the judge 38. Expected disagreement is therefore only 0.046, so
+an observed 0.0198 reads as 0.573 — the same data that is 75.6%
+exact and 97.6% within one point. This is the documented "high agreement, low
+kappa" paradox (Feinstein & Cicchetti, 1990): it is what a restricted score
+range does to the statistic. The summaries were uniformly good, which is not
+the same as the judge being unreliable.
+
+**And a rewrite is not free.** The rubric text and the response schema are
+hashed into the judge cache key and stored on every human label, so editing the
+rubric is a deliberate tier-2 baseline reset that also invalidates all 41
+labels. Paying that to correct a bias the matrix says is absent is not a trade
+worth making.
+
+### Three repeats understated the noise floor by half
+
+The first noise floor used three repeats and reported a tier-1 span of 1.0
+percentage points, traced to a single case (`gold_0031`) changing category
+between otherwise identical runs. Ten repeats report **2.1 points**, and a
+second case (`gold_0008`) that three draws never caught. The dev pass rate
+ranges over 82, 83 and 84 of 96 with nothing changed at all — same prompt, same
+pinned snapshot, temperature 0.
+
+Greedy decoding is not bit-stable at the provider, and three repeats do not
+reach the tail of a distribution this narrow. Both facts matter for the same
+reason: a system built on the assumption that tier 1 is reproducible would
+report its first regression on its own noise, and one calibrated on three
+repeats would set a threshold at half the floor's real width.
+
+Tier 2 has a floor for the first time here, and it is small: the judge's
+run-to-run standard deviation is **0.038** rubric points. The judge is far more
+consistent with itself than with a person, whose disagreement with it is 0.563
+points RMS. Folding that drift into the paired bootstrap moved the tier-2 MDE
+from 0.276 to 0.314 points — the difference between a figure that counts case
+sampling only and one that counts the instrument too.
+
+`calibrate noise-floor` is the one command here meant to spend money on work it
+has already done. A replayed response is identical by construction, so a cached
+repeat would report a floor of exactly zero and license a threshold of any
+size; calibration runs therefore neither read nor write either cache.
+
+### What these numbers cannot tell you
+
+- **The judge interval straddles its own decision point.** [0.326, 0.784]
+  contains 0.60, so 41 labels cannot settle whether the agreement clears the
+  conventional bar. 0.573 is the point estimate, not a verdict.
+- **There is no human-human baseline on summary quality.** The 0.672 above is
+  category agreement. Nobody has measured how well two people agree on a 1–5
+  summary score for this data, so it is unknown whether 0.573 sits below human
+  parity or at it — the single most useful thing left to measure, and it costs
+  only a second labeller's time.
+- **The annotator overlap is not a sample.** `add --secondary` offers case ids
+  in order, so the 30 annotated cases are the contiguous block
+  `gold_0002`–`gold_0031`: 21 billing, 5 technical, 4 general, and no `account`
+  cases. κ = 0.672 is therefore mostly a statement about billing.
+- **The tier-1 MDE rests on an assumed discordant rate.** 13.2 points assumes
+  2p(1−p) = 0.219, which describes an unrelated system rather than the next
+  revision of this prompt — two revisions of one prompt fail on mostly the same
+  cases. Measured between two identical runs the rate is 0.007, which correctly
+  says identical runs are indistinguishable. The truth for a real prompt edit
+  lies between and is unknowable until the edit exists, so a comparison must
+  measure the rate from the actual pair of runs rather than inherit this
+  assumption. What holds regardless: fewer than six one-directional flips
+  cannot reach significance at any n.
