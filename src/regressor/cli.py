@@ -104,6 +104,18 @@ from regressor.dataset import (
 )
 from regressor.graders import REGISTRY, GraderSpec
 from regressor.judge import JudgeConfig
+from regressor.policy import (
+    POLICY_RELPATH,
+    VERDICT_BLOCK,
+    VERDICT_PASS,
+    VERDICT_WARN,
+    Decision,
+    PolicyConfig,
+    PolicyError,
+    decide,
+    load_policy,
+    write_policy,
+)
 from regressor.pricing import PricingError
 from regressor.prompts import PromptError, load_prompt_by_id
 from regressor.runner import (
@@ -1573,6 +1585,87 @@ def _print_slice_warnings(analysis: SliceAnalysis) -> None:
         console.print(f"[yellow]note:[/yellow] [dim]{message}[/dim]")
 
 
+_VERDICT_STYLE = {
+    VERDICT_PASS: ("bold green", "green"),
+    VERDICT_WARN: ("bold yellow", "yellow"),
+    VERDICT_BLOCK: ("bold red", "red"),
+}
+
+
+def _policy_path(args: argparse.Namespace) -> Path:
+    return args.policy if args.policy is not None else Path.cwd() / POLICY_RELPATH
+
+
+def _threshold(value: float | None) -> str:
+    return "-" if value is None else f"{value:.5f}"
+
+
+def _print_policy(policy: PolicyConfig) -> None:
+    table = Table(title="thresholds in force", title_justify="left", header_style="bold")
+    table.add_column("tier")
+    table.add_column("warn drop", justify="right")
+    table.add_column("block drop", justify="right")
+    table.add_column("measured floor", justify="right")
+    table.add_column("unit")
+    for number, thresholds in ((1, policy.tier1), (2, policy.tier2)):
+        table.add_row(
+            str(number),
+            _threshold(thresholds.warn_drop),
+            _threshold(thresholds.block_drop),
+            _threshold(thresholds.noise_floor),
+            thresholds.unit,
+        )
+    console.print(table)
+    # Printed as prose rather than squeezed into a table cell: the derivation
+    # is the justification for the whole gate, and a column narrow enough to
+    # elide it would hide exactly the part a reviewer needs to check.
+    for number, thresholds in ((1, policy.tier1), (2, policy.tier2)):
+        console.print(f"[dim]tier {number}: {thresholds.source}[/dim]")
+    console.print(
+        f"[dim]alpha={policy.alpha}, significance required to block="
+        f"{policy.require_significance_to_block}, slice findings capped at "
+        f"{policy.slice_max_verdict}.[/dim]"
+    )
+    source = f"read from {policy.path}" if policy.path is not None else "derived defaults only"
+    console.print(f"[dim]{source}.[/dim]")
+    for override in policy.overrides:
+        console.print(f"[yellow]override:[/yellow] [dim]{override}[/dim]")
+
+
+def _print_decision(decision: Decision) -> None:
+    style, border = _VERDICT_STYLE[decision.verdict]
+    lines = [f"[{style}]{decision.verdict}[/{style}]"]
+    for verdict in (VERDICT_BLOCK, VERDICT_WARN):
+        for reason in decision.of(verdict):
+            tier = f"tier {reason.tier} " if reason.tier is not None else ""
+            lines.append(f"  [{_VERDICT_STYLE[verdict][0]}]{verdict}[/] {tier}{reason.message}")
+    if not decision.reasons:
+        lines.append(
+            "  [dim]no tier dropped past its measured threshold, and nothing made the "
+            "comparison hard to read.[/dim]"
+        )
+    console.print(Panel("\n".join(lines), title="verdict", border_style=border))
+    for clamp in decision.clamped:
+        console.print(f"[bold]noise floor held:[/bold] [dim]{clamp}[/dim]")
+
+
+def _policy(args: argparse.Namespace) -> int:
+    """Show the policy in force, or write the derived defaults down."""
+    policy = load_policy(_policy_path(args), load_report(_report_path(args)))
+    console.rule("[bold]decision policy[/bold]")
+    _print_policy(policy)
+    if args.write:
+        target = _policy_path(args)
+        write_policy(target, policy)
+        console.print(f"\n[bold green]Wrote {target}.[/bold green]")
+        console.print(
+            "[dim]Commit it: the thresholds become a reviewed artefact rather than whatever "
+            "the last calibration implied. A drop at or inside the measured noise floor can "
+            "still never BLOCK, however this file is edited.[/dim]"
+        )
+    return 0
+
+
 def _compare(args: argparse.Namespace) -> int:
     report = load_report(_report_path(args))
     with open_store(args.db) as store:
@@ -1620,12 +1713,21 @@ def _compare(args: argparse.Namespace) -> int:
         _print_slice_tier(analysis, 2, "points")
         _print_slice_warnings(analysis)
 
-    console.print(
-        "\n[dim]Reported, not decided: this command exits 0 whatever it found. A build "
-        "verdict needs a policy, and a threshold inside a tier's MDE cannot tell a "
-        "regression from the instrument.[/dim]"
-    )
-    return 0
+    console.rule("[bold]decision[/bold]")
+    policy = load_policy(_policy_path(args), report)
+    decision = decide(comparison, analysis, policy=policy)
+    _print_decision(decision)
+    if args.show_policy:
+        console.print()
+        _print_policy(policy)
+
+    if args.no_gate:
+        console.print(
+            f"[dim]--no-gate: exiting 0 despite {decision.verdict}. The verdict above "
+            f"is still the verdict.[/dim]"
+        )
+        return 0
+    return decision.exit_code
 
 
 # --- baseline pointer -------------------------------------------------------
@@ -2118,9 +2220,40 @@ def _add_compare_command(
         help="below this many paired cases a slice is flagged underpowered",
     )
     parser.add_argument("--no-slices", action="store_true", help="whole-dataset comparison only")
+    parser.add_argument(
+        "--no-gate",
+        action="store_true",
+        help="always exit 0, whatever the verdict (the verdict is still printed)",
+    )
+    parser.add_argument("--show-policy", action="store_true", help="print the thresholds in force")
+    _add_policy_flag(parser)
     _add_db_flag(parser)
     _add_report_flag(parser)
     _add_baseline_flag(parser)
+
+
+def _add_policy_flag(target: argparse.ArgumentParser) -> None:
+    target.add_argument(
+        "--policy",
+        type=Path,
+        default=None,
+        help=f"decision policy file (default: ./{POLICY_RELPATH.as_posix()})",
+    )
+
+
+def _add_policy_command(
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
+    parser = subparsers.add_parser(
+        "policy", help="show the decision thresholds, derived from the measured noise floor"
+    )
+    parser.add_argument(
+        "--write",
+        action="store_true",
+        help="write the effective policy to the config file so it can be reviewed",
+    )
+    _add_report_flag(parser)
+    _add_policy_flag(parser)
 
 
 def _add_baseline_commands(
@@ -2176,6 +2309,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_label_command(subparsers)
     _add_baseline_commands(subparsers)
     _add_compare_command(subparsers)
+    _add_policy_command(subparsers)
     return parser
 
 
@@ -2265,6 +2399,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "baseline": _baseline,
     "promote": _promote,
     "compare": _compare,
+    "policy": _policy,
 }
 
 
@@ -2293,6 +2428,7 @@ def main(argv: list[str] | None = None) -> int:
         RunnerError,
         BaselineError,
         ComparisonError,
+        PolicyError,
     ) as exc:
         # Every one of these means an input was wrong - a missing prompt file, an
         # unpriced model under a ceiling, a run id that is not there. They are

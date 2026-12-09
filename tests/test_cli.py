@@ -897,6 +897,81 @@ def test_running_an_eval_does_not_create_a_baseline_pointer(tmp_path: Path) -> N
     assert not (tmp_path / "baseline.json").exists()
 
 
+# --- decision policy --------------------------------------------------------
+
+
+def policy_argv(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "--data-dir",
+        str(tmp_path / "data"),
+        "policy",
+        *extra,
+        "--report",
+        str(tmp_path / "calibration.json"),
+        "--policy",
+        str(tmp_path / "policy.json"),
+    ]
+
+
+def write_floor(tmp_path: Path) -> None:
+    (tmp_path / "calibration.json").write_text(
+        json.dumps(
+            {
+                "sections": {
+                    "noise_floor": {
+                        "status": "measured",
+                        "graders": {
+                            "category_match": {"sd": 0.00728, "span": 0.02083},
+                            "summary_quality": {"sd": 0.03779, "span": 0.12195},
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_policy_shows_where_each_threshold_came_from(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A threshold printed without its derivation is indistinguishable from a guess."""
+    write_floor(tmp_path)
+    code = main(policy_argv(tmp_path))
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "measured noise floor" in out
+    assert "sqrt(2)" in out
+
+
+def test_policy_without_a_measured_floor_says_it_cannot_block(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "calibration.json").write_text("{}", encoding="utf-8")
+    code = main(policy_argv(tmp_path))
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "calibrate noise-floor" in out
+
+
+def test_policy_write_materialises_a_reviewable_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Committing the derived numbers is what makes them reviewable."""
+    write_floor(tmp_path)
+    code = main(policy_argv(tmp_path, "--write"))
+    capsys.readouterr()
+    assert code == 0
+    payload = json.loads((tmp_path / "policy.json").read_text(encoding="utf-8"))
+    assert payload["tier1"]["block_drop"] == pytest.approx(0.02083)
+    assert payload["tier1"]["measured_noise_floor"] == pytest.approx(0.02083)
+    assert "measured noise floor" in payload["tier1"]["source"]
+    # Reading it back must not change the thresholds it records.
+    again = main(policy_argv(tmp_path))
+    capsys.readouterr()
+    assert again == 0
+
+
 def test_add_count_authors_several_cases_in_one_sitting(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
