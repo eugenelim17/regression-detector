@@ -65,7 +65,6 @@ from regressor.stats import (
     ALPHA,
     BOOTSTRAP_RESAMPLES,
     FDR_ALPHA,
-    MIN_SAMPLE_FOR_SD,
     MIN_SLICE_N,
     POWER,
     FdrCorrection,
@@ -363,38 +362,24 @@ def _tier2_for(
         grader_name=GRADER_SUMMARY,
     )
     comparison = compare_summary_tier(pairing, resamples=resamples, seed=seed)
-    if comparison.result is not None and comparison.result.n < MIN_SAMPLE_FOR_SD:
-        # One pair has no sampling distribution: every resample is the same
-        # point, so the achieved significance level is 0 or 1 by construction
-        # rather than by evidence. A slice with a single judged case that moved
-        # would otherwise come back at p = 0.0, survive the correction, and be
-        # reported as a finding off one email. This is undefined rather than
-        # merely underpowered, so it is kept out of the family entirely.
-        return SliceTierResult(
-            tier=2,
-            grader_name=GRADER_SUMMARY,
-            n=comparison.result.n,
-            p_value=None,
-            q_value=None,
-            effect=comparison.result.mean_difference,
-            effect_unit=UNIT_RUBRIC_POINTS,
-            absent_reason=(
-                f"{comparison.result.n} judged pair(s): a paired bootstrap needs at least "
-                f"{MIN_SAMPLE_FOR_SD}, because one pair has no sampling distribution and "
-                f"its p-value would be 0 or 1 by construction"
-            ),
-            underpowered_by_size=True,
-            underpowered_by_flips=None,
-            detail=comparison,
-        )
     if comparison.result is None:
+        # No test, but the observed move is still shown when there were pairs
+        # at all. "This one case dropped a point, and one case cannot support a
+        # test" is a more useful line than a blank row, and it keeps the reason
+        # a slice is untested visible rather than looking like missing data.
+        observed = (
+            sum(pairing.candidate_scores) / pairing.n_pairs
+            - sum(pairing.baseline_scores) / pairing.n_pairs
+            if pairing.n_pairs
+            else None
+        )
         return SliceTierResult(
             tier=2,
             grader_name=GRADER_SUMMARY,
-            n=0,
+            n=pairing.n_pairs,
             p_value=None,
             q_value=None,
-            effect=None,
+            effect=observed,
             effect_unit=UNIT_RUBRIC_POINTS,
             absent_reason=comparison.absent_reason,
             underpowered_by_size=True,

@@ -22,7 +22,7 @@ from regressor.dataset import (
 )
 from regressor.judge import JudgeConfig
 from regressor.runner import RunnerConfig, run_eval
-from regressor.store import KIND_CALIBRATION, open_store
+from regressor.store import KIND_CALIBRATION, ResultRow, RunRecord, open_store, utc_now_iso
 from tests.factories import MODEL, UNPRICED_MODEL, golden, prompt_config
 from tests.stubs import StubProvider, classification, verdict
 
@@ -970,6 +970,156 @@ def test_policy_write_materialises_a_reviewable_file(
     again = main(policy_argv(tmp_path))
     capsys.readouterr()
     assert again == 0
+
+
+# --- the structured diff ----------------------------------------------------
+
+
+def two_runs_in(db: Path) -> None:
+    """A baseline and a candidate that broke one case, written directly."""
+
+    def record(run_id: str, *, broke: bool, prompt_hash: str) -> None:
+        with open_store(db) as store:
+            store.start_run(
+                RunRecord(
+                    run_id=run_id,
+                    started_at=utc_now_iso(),
+                    finished_at=None,
+                    status="running",
+                    prompt_id="v1_baseline",
+                    prompt_hash=prompt_hash,
+                    model_snapshot=MODEL,
+                    judge_snapshot="gpt-4o-2024-08-06",
+                    dataset_hash="b" * 64,
+                    git_sha="deadbeef",
+                    samples=1,
+                    rubric_hash="r" * 64,
+                )
+            )
+            body = json.dumps(
+                {
+                    "category": "general" if broke else "billing",
+                    "summary": "A vague question." if broke else "Wants a refund.",
+                }
+            )
+            store.record_results(
+                [
+                    ResultRow(
+                        run_id=run_id,
+                        example_id="gold_0001",
+                        sample_index=0,
+                        grader_name=grader,
+                        score=score,
+                        passed=not broke,
+                        reason=None,
+                        raw_output=body,
+                        prompt_tokens=100,
+                        completion_tokens=20,
+                        latency_ms=500.0,
+                        cached=False,
+                        created_at=utc_now_iso(),
+                    )
+                    for grader, score in (
+                        ("category_match", 0.0 if broke else 1.0),
+                        ("summary_quality", 2.0 if broke else 5.0),
+                    )
+                ]
+            )
+            store.finish_run(run_id, "complete")
+
+    record("base", broke=False, prompt_hash="a" * 64)
+    record("cand", broke=True, prompt_hash="c" * 64)
+
+
+def compare_argv(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "--data-dir",
+        str(tmp_path / "data"),
+        "compare",
+        "cand",
+        "--baseline-run",
+        "base",
+        "--db",
+        str(tmp_path / "runs.db"),
+        "--report",
+        str(tmp_path / "calibration.json"),
+        "--policy",
+        str(tmp_path / "policy.json"),
+        *extra,
+    ]
+
+
+def test_compare_renders_the_four_sections_in_reading_order(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The verdict comes first.
+
+    Statistics before it would bury the one line that decides whether to keep
+    reading.
+    """
+    dataset_with(tmp_path, golden("gold_0001", expected="billing"))
+    write_floor(tmp_path)
+    two_runs_in(tmp_path / "runs.db")
+
+    code = main(compare_argv(tmp_path))
+    out = capsys.readouterr().out
+
+    assert code == 0  # one case of one is inside the measured floor
+    verdict = out.index("1. verdict")
+    tiers = out.index("2. per-tier statistics")
+    slices = out.index("3. per-slice")
+    cases = out.index("4. changed cases")
+    assert verdict < tiers < slices < cases
+
+
+def test_compare_shows_the_flipped_case_before_and_after(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The ids alone are not actionable; the outputs are."""
+    dataset_with(tmp_path, golden("gold_0001", expected="billing"))
+    write_floor(tmp_path)
+    two_runs_in(tmp_path / "runs.db")
+
+    main(compare_argv(tmp_path))
+    out = capsys.readouterr().out
+
+    assert "BROKE" in out
+    assert "gold_0001" in out
+    assert "Wants a refund." in out
+    assert "A vague question." in out
+    assert "expected category: billing" in out
+
+
+def test_compare_json_is_one_document_with_every_section(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dataset_with(tmp_path, golden("gold_0001", expected="billing"))
+    write_floor(tmp_path)
+    two_runs_in(tmp_path / "runs.db")
+
+    code = main(compare_argv(tmp_path, "--json"))
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert payload["verdict"] in {"PASS", "WARN", "BLOCK"}
+    assert payload["comparison"]["tier1"][0]["newly_broken_ids"] == ["gold_0001"]
+    assert payload["comparison"]["flipped"][0]["before"]["category"] == "billing"
+    assert payload["comparison"]["flipped"][0]["after"]["category"] == "general"
+    assert payload["policy"]["tier1"]["block_drop"] is not None
+    assert payload["slices"] is not None
+
+
+def test_compare_no_flips_omits_the_case_section(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dataset_with(tmp_path, golden("gold_0001", expected="billing"))
+    write_floor(tmp_path)
+    two_runs_in(tmp_path / "runs.db")
+
+    main(compare_argv(tmp_path, "--no-flips"))
+    out = capsys.readouterr().out
+    assert "4. changed cases" not in out
+    assert "2. per-tier statistics" in out
 
 
 def test_add_count_authors_several_cases_in_one_sitting(

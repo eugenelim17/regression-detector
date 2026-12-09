@@ -23,6 +23,7 @@ a judged regression invisible.
 
 import argparse
 import asyncio
+import json
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -79,10 +80,17 @@ from regressor.calibration import (
     utc_now_iso as calibration_now,
 )
 from regressor.compare import (
+    CHANGE_BROKEN,
+    CHANGE_FIXED,
+    CHANGE_SCORE_DROP,
+    CHANGE_SCORE_GAIN,
     GRADER_CATEGORY,
     Comparison,
     ComparisonError,
+    OutputDiff,
     compare_runs,
+    comparison_payload,
+    flipped_outputs,
 )
 from regressor.contracts import CATEGORIES, Category, PromptConfig
 from regressor.dataset import (
@@ -114,6 +122,7 @@ from regressor.policy import (
     PolicyError,
     decide,
     load_policy,
+    policy_payload,
     write_policy,
 )
 from regressor.pricing import PricingError
@@ -127,7 +136,7 @@ from regressor.runner import (
     estimate_run_cost_usd,
     run_eval,
 )
-from regressor.slices import SliceAnalysis, analyse_slices
+from regressor.slices import SliceAnalysis, analyse_slices, slice_payload
 from regressor.stats import ALPHA, FDR_ALPHA, MIN_SLICE_N, POWER
 from regressor.store import (
     DEFAULT_DB_RELPATH,
@@ -1666,8 +1675,108 @@ def _policy(args: argparse.Namespace) -> int:
     return 0
 
 
+# Hashes are abbreviated in the header table; a full one is 64 hex characters
+# and six of them side by side would push the two output columns off screen.
+_SHA256_HEX_LENGTH = 64
+
+
+def _print_diff_header(comparison: Comparison) -> None:
+    """What produced the two sides, so the diff is attributable."""
+    before, after = comparison.baseline, comparison.candidate
+    table = Table(show_header=True, header_style="bold", title_justify="left")
+    table.add_column("")
+    table.add_column("baseline")
+    table.add_column("candidate")
+    table.add_row("run", before.run_id, after.run_id)
+    table.add_row("prompt", before.prompt_id, after.prompt_id)
+    for label, left, right in (
+        ("prompt hash", before.prompt_hash, after.prompt_hash),
+        ("model", before.model_snapshot, after.model_snapshot),
+        ("judge", before.judge_snapshot or "-", after.judge_snapshot or "-"),
+        ("rubric", before.rubric_hash or "-", after.rubric_hash or "-"),
+        ("dataset", before.dataset_hash, after.dataset_hash),
+        ("git", before.git_sha or "-", after.git_sha or "-"),
+    ):
+        shorten = _SHA256_HEX_LENGTH in (len(left), len(right))
+        changed = left != right
+        style = "bold yellow" if changed else "dim"
+        cells = [value[:12] if shorten else value for value in (left, right)]
+        table.add_row(label, f"[{style}]{cells[0]}[/{style}]", f"[{style}]{cells[1]}[/{style}]")
+    console.print(table)
+
+
+def _judged(score: float | None) -> str:
+    """A 1-5 judged score, or a dash when the case carried no reference."""
+    return "-" if score is None else f"{score:.0f} / 5"
+
+
+def _diff_panel(diff: OutputDiff) -> Panel:
+    """One case, before and after, with the label it was scored against."""
+    titles = {
+        CHANGE_BROKEN: "[bold red]BROKE[/bold red]",
+        CHANGE_FIXED: "[bold green]FIXED[/bold green]",
+        CHANGE_SCORE_DROP: "[bold yellow]SCORE DOWN[/bold yellow]",
+        CHANGE_SCORE_GAIN: "[green]score up[/green]",
+    }
+    lines: list[str] = []
+    if diff.expected_category is not None:
+        acceptable = (
+            f" (also acceptable: {', '.join(diff.acceptable_categories)})"
+            if len(diff.acceptable_categories) > 1
+            else ""
+        )
+        lines.append(f"[dim]expected category:[/dim] {diff.expected_category}{acceptable}")
+    if diff.category_changed:
+        lines.append(
+            f"[dim]category:[/dim] [red]{diff.before_category}[/red] -> "
+            f"[green]{diff.after_category}[/green]"
+        )
+    else:
+        lines.append(f"[dim]category:[/dim] {diff.before_category} [dim](unchanged)[/dim]")
+    if diff.before_score is not None or diff.after_score is not None:
+        lines.append(
+            f"[dim]judged score:[/dim] {_judged(diff.before_score)} -> {_judged(diff.after_score)}"
+        )
+    if diff.summary_changed:
+        lines.append(f"\n[dim]summary before:[/dim]\n  {diff.before_summary}")
+        lines.append(f"[dim]summary after:[/dim]\n  {diff.after_summary}")
+    else:
+        lines.append(f"\n[dim]summary (unchanged):[/dim]\n  {diff.before_summary}")
+    if diff.after_reason:
+        lines.append(f"\n[dim]judge on the candidate:[/dim] {diff.after_reason}")
+    if diff.in_holdout:
+        lines.append("\n[bold yellow]this case is in the locked holdout.[/bold yellow]")
+    return Panel(
+        "\n".join(lines),
+        title=f"{titles[diff.change]}  {diff.example_id}",
+        title_align="left",
+        border_style="red" if diff.change == CHANGE_BROKEN else "dim",
+    )
+
+
+def _print_flipped(diffs: Sequence[OutputDiff], *, shown: int, total: int) -> None:
+    if not diffs:
+        console.print("[dim]No case changed verdict or judged score.[/dim]")
+        return
+    for diff in diffs:
+        console.print(_diff_panel(diff))
+    if shown < total:
+        console.print(
+            f"[dim]{shown} of {total} changed case(s) shown; raise --flips to see more.[/dim]"
+        )
+    holdout = sum(1 for diff in diffs if diff.in_holdout)
+    if holdout:
+        console.print(
+            f"[bold yellow]{holdout} of these are holdout cases.[/bold yellow] [dim]Reading "
+            f"them spends a budget that does not refill - the holdout can only tell a real "
+            f"improvement from a score that rose on re-read cases while it stays "
+            f"unread.[/dim]"
+        )
+
+
 def _compare(args: argparse.Namespace) -> int:
     report = load_report(_report_path(args))
+    policy = load_policy(_policy_path(args), report)
     with open_store(args.db) as store:
         baseline_id = args.baseline_run
         if baseline_id is None:
@@ -1680,9 +1789,9 @@ def _compare(args: argparse.Namespace) -> int:
             alpha=args.alpha,
             power=args.power,
         )
+        examples = _select_examples(args.data_dir, args.split, args.limit)
         analysis = None
         if not args.no_slices:
-            examples = _select_examples(args.data_dir, args.split, args.limit)
             analysis = analyse_slices(
                 store,
                 baseline_id=baseline_id,
@@ -1693,37 +1802,63 @@ def _compare(args: argparse.Namespace) -> int:
                 fdr_alpha=args.fdr,
                 min_n=args.min_slice_n,
             )
+        all_diffs = () if args.no_flips else flipped_outputs(store, comparison, examples=examples)
 
-    console.rule("[bold]comparison[/bold]")
-    console.print(
-        f"[dim]baseline {baseline_id}\ncandidate {args.candidate}\n"
-        f"alpha={args.alpha}, power={args.power:.0%}. Tiers reported separately, in their "
-        f"own units.[/dim]\n"
-    )
+    diffs = all_diffs[: args.flips]
+    decision = decide(comparison, analysis, policy=policy)
+
+    if args.json:
+        payload: dict[str, Any] = {
+            "verdict": decision.verdict,
+            "reasons": [
+                {
+                    "code": reason.code,
+                    "verdict": reason.verdict,
+                    "tier": reason.tier,
+                    "message": reason.message,
+                }
+                for reason in decision.reasons
+            ],
+            "noise_floor_held": list(decision.clamped),
+            "policy": policy_payload(policy),
+            "comparison": comparison_payload(comparison, diffs),
+            "slices": None if analysis is None else slice_payload(analysis),
+        }
+        console.print_json(json.dumps(payload))
+        return 0 if args.no_gate else decision.exit_code
+
+    # The order is the order a reviewer reads in: the answer, then why, then
+    # where. Statistics before the verdict would bury the one line that
+    # decides whether to keep reading.
+    console.rule("[bold]1. verdict[/bold]")
+    _print_decision(decision)
+    if args.show_policy:
+        console.print()
+        _print_policy(policy)
+    console.print()
+    _print_diff_header(comparison)
+    console.print()
     _print_caveats(comparison)
-    _print_overall(comparison)
 
+    console.rule("[bold]2. per-tier statistics[/bold]")
+    _print_overall(comparison)
     for absent in comparison.thresholds.absent:
         console.print(f"[yellow]no threshold:[/yellow] [dim]{absent}[/dim]")
 
     if analysis is not None:
-        console.rule("[bold]by slice[/bold]")
+        console.rule("[bold]3. per-slice[/bold]")
         _print_slice_tier(analysis, 1, "pp")
         console.print()
         _print_slice_tier(analysis, 2, "points")
         _print_slice_warnings(analysis)
 
-    console.rule("[bold]decision[/bold]")
-    policy = load_policy(_policy_path(args), report)
-    decision = decide(comparison, analysis, policy=policy)
-    _print_decision(decision)
-    if args.show_policy:
-        console.print()
-        _print_policy(policy)
+    if not args.no_flips:
+        console.rule("[bold]4. changed cases[/bold]")
+        _print_flipped(diffs, shown=len(diffs), total=len(all_diffs))
 
     if args.no_gate:
         console.print(
-            f"[dim]--no-gate: exiting 0 despite {decision.verdict}. The verdict above "
+            f"\n[dim]--no-gate: exiting 0 despite {decision.verdict}. The verdict above "
             f"is still the verdict.[/dim]"
         )
         return 0
@@ -2226,6 +2361,20 @@ def _add_compare_command(
         help="always exit 0, whatever the verdict (the verdict is still printed)",
     )
     parser.add_argument("--show-policy", action="store_true", help="print the thresholds in force")
+    parser.add_argument(
+        "--flips",
+        type=int,
+        default=20,
+        help="how many changed cases to show before and after (default: 20)",
+    )
+    parser.add_argument(
+        "--no-flips", action="store_true", help="omit the per-case before/after section"
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit the whole diff as one JSON document instead of rendering it",
+    )
     _add_policy_flag(parser)
     _add_db_flag(parser)
     _add_report_flag(parser)
@@ -2324,9 +2473,12 @@ def _print_status() -> None:
     console.print("  regressor label                            score summaries by hand")
     console.print("  regressor baseline                         show the pinned baseline")
     console.print("  regressor promote <run_id>                 pin a run as production")
+    console.print("  regressor policy [--write]                 show the decision thresholds")
+    console.print("  regressor compare <run_id>                 diff against the baseline")
     console.print(
-        "\n[dim]The run report and Slack alerting arrive in a later session. Promotion is "
-        "never automatic: the pointer moves only when a person runs `promote`.[/dim]"
+        "\n[dim]`compare` exits 1 on BLOCK and 0 otherwise; --json emits the whole diff as "
+        "one document. Promotion is never automatic: the pointer moves only when a person "
+        "runs `promote`. Slack alerting arrives in a later session.[/dim]"
     )
 
 

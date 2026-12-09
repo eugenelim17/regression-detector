@@ -31,7 +31,8 @@ should be read against; turning that into a build verdict is a separate
 decision with its own policy.
 """
 
-from collections.abc import Iterable, Mapping
+import json
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,11 +41,13 @@ from regressor.calibration import (
     SECTION_NOISE_FLOOR,
     STATUS_MEASURED,
 )
+from regressor.dataset import SPLIT_HOLDOUT, GoldenExample
 from regressor.graders import spec
 from regressor.runner import STATUS_COMPLETE
 from regressor.stats import (
     ALPHA,
     BOOTSTRAP_RESAMPLES,
+    MIN_SAMPLE_FOR_SD,
     POWER,
     McNemarMde,
     McNemarResult,
@@ -420,7 +423,20 @@ def compare_summary_tier(
     seed: int = 0,
     worst: int = 5,
 ) -> SummaryComparison:
-    """Paired bootstrap on tier-2 score differences."""
+    """Paired bootstrap on tier-2 score differences.
+
+    Refuses to produce a result below `MIN_SAMPLE_FOR_SD` pairs. A single pair
+    has no sampling distribution - every resample is the same point - so the
+    interval collapses onto the observed difference and excludes zero
+    whenever that difference is non-zero, and the achieved significance level
+    comes back as 0 or 1 by construction rather than by evidence. Left
+    unguarded, one judged case that moved a point produces a confident
+    interval that the decision policy reads as significant, and a build fails
+    on one email. The guard lives here, where the statistic is computed,
+    rather than in each caller: the slice analysis had its own copy and the
+    whole-dataset path did not, which is exactly how one of them stayed
+    broken.
+    """
     tier = spec(pairing.grader_name).tier
     if pairing.n_pairs == 0:
         return SummaryComparison(
@@ -431,6 +447,22 @@ def compare_summary_tier(
             absent_reason=(
                 "no case carries a judged score in both runs, so there is no tier-2 pair - "
                 "a missing reference summary is a property of the dataset, not a quality change"
+            ),
+            largest_drops=(),
+            cases_worse=0,
+            cases_better=0,
+        )
+    if pairing.n_pairs < MIN_SAMPLE_FOR_SD:
+        return SummaryComparison(
+            grader_name=pairing.grader_name,
+            tier=tier,
+            pairing=pairing,
+            result=None,
+            absent_reason=(
+                f"{pairing.n_pairs} judged pair(s): a paired bootstrap needs at least "
+                f"{MIN_SAMPLE_FOR_SD}, because one pair has no sampling distribution and its "
+                f"interval and p-value would be decided by construction rather than by "
+                f"evidence"
             ),
             largest_drops=(),
             cases_worse=0,
@@ -699,3 +731,300 @@ def compare_runs(
         alpha=alpha,
         power=power,
     )
+
+
+# --- per-case diff ----------------------------------------------------------
+#
+# A verdict says whether to look; this says where. Every row above is an
+# aggregate, and an aggregate cannot be acted on: "tier 1 fell 8.3pp" tells a
+# reviewer nothing about whether the prompt broke refund emails or started
+# answering in the wrong language. The outputs themselves do.
+
+CHANGE_BROKEN = "tier1_broken"
+CHANGE_FIXED = "tier1_fixed"
+CHANGE_SCORE_DROP = "tier2_drop"
+CHANGE_SCORE_GAIN = "tier2_gain"
+
+# Order a reviewer wants: what broke, then what got worse, then what improved.
+_CHANGE_ORDER = {
+    CHANGE_BROKEN: 0,
+    CHANGE_SCORE_DROP: 1,
+    CHANGE_FIXED: 2,
+    CHANGE_SCORE_GAIN: 3,
+}
+
+
+@dataclass(frozen=True)
+class OutputDiff:
+    """One case's two outputs, with the label they were scored against.
+
+    The expected category travels with the pair because a category flip is
+    only legible beside it: `billing -> general` is a break when the label is
+    billing and a *fix* when the label is general, and the two look identical
+    without it. `acceptable_categories` comes too, since a case with a
+    defensible second routing was never scored wrong for taking it.
+    """
+
+    example_id: str
+    change: str
+    expected_category: str | None
+    acceptable_categories: tuple[str, ...]
+    before_category: str | None
+    after_category: str | None
+    before_summary: str | None
+    after_summary: str | None
+    before_score: float | None
+    after_score: float | None
+    before_reason: str | None
+    after_reason: str | None
+    in_holdout: bool
+
+    @property
+    def category_changed(self) -> bool:
+        return self.before_category != self.after_category
+
+    @property
+    def summary_changed(self) -> bool:
+        return self.before_summary != self.after_summary
+
+
+def _parse_output(raw: str | None) -> tuple[str | None, str | None]:
+    """Pull the category and summary out of a stored response body.
+
+    A row whose body is absent or unparsable is a real state - the run records
+    failures rather than dropping them - so it returns None rather than
+    raising. A diff that refused to render because one side failed to parse
+    would hide the most interesting case in the comparison.
+    """
+    if not raw:
+        return None, None
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None, None
+    if not isinstance(payload, Mapping):
+        return None, None
+    category = payload.get("category")
+    summary = payload.get("summary")
+    return (
+        str(category) if isinstance(category, str) else None,
+        str(summary) if isinstance(summary, str) else None,
+    )
+
+
+def _by_example(rows: Iterable[ResultRow]) -> dict[str, ResultRow]:
+    return {row.example_id: row for row in rows}
+
+
+def flipped_outputs(
+    store: Store,
+    comparison: Comparison,
+    *,
+    examples: Sequence[GoldenExample] = (),
+    limit: int | None = None,
+) -> tuple[OutputDiff, ...]:
+    """Before-and-after outputs for every case whose verdict or score moved.
+
+    Deliberately includes the fixes as well as the breaks. A prompt edit that
+    repairs six cases and breaks six has a flat pass rate and is not a neutral
+    change: it swapped which inputs work, and only the per-case view shows
+    that. Reporting the breaks alone would present it as nothing happening.
+    """
+    labels = {example.id: example for example in examples}
+
+    category_before = _by_example(store.fetch_results(comparison.baseline.run_id, GRADER_CATEGORY))
+    category_after = _by_example(store.fetch_results(comparison.candidate.run_id, GRADER_CATEGORY))
+    summary_before = _by_example(store.fetch_results(comparison.baseline.run_id, GRADER_SUMMARY))
+    summary_after = _by_example(store.fetch_results(comparison.candidate.run_id, GRADER_SUMMARY))
+
+    changes: dict[str, str] = {}
+    for item in comparison.category:
+        if item.grader_name != GRADER_CATEGORY:
+            continue
+        for example_id in item.newly_broken:
+            changes[example_id] = CHANGE_BROKEN
+        for example_id in item.newly_fixed:
+            changes[example_id] = CHANGE_FIXED
+
+    summary_comparison = comparison.summary
+    if summary_comparison is not None and summary_comparison.pairing is not None:
+        pairing = summary_comparison.pairing
+        for example_id, before, after in zip(
+            pairing.example_ids, pairing.baseline_scores, pairing.candidate_scores, strict=True
+        ):
+            if after == before:
+                continue
+            # A category flip is the louder fact about the same case, so it
+            # wins the label rather than being overwritten by a score move.
+            changes.setdefault(
+                example_id, CHANGE_SCORE_DROP if after < before else CHANGE_SCORE_GAIN
+            )
+
+    diffs: list[OutputDiff] = []
+    for example_id, change in changes.items():
+        before_row = category_before.get(example_id) or summary_before.get(example_id)
+        after_row = category_after.get(example_id) or summary_after.get(example_id)
+        before_category, before_summary = _parse_output(
+            before_row.raw_output if before_row else None
+        )
+        after_category, after_summary = _parse_output(after_row.raw_output if after_row else None)
+        judged_before = summary_before.get(example_id)
+        judged_after = summary_after.get(example_id)
+        example = labels.get(example_id)
+        diffs.append(
+            OutputDiff(
+                example_id=example_id,
+                change=change,
+                expected_category=example.expected_category if example else None,
+                acceptable_categories=tuple(example.acceptable_categories) if example else (),
+                before_category=before_category,
+                after_category=after_category,
+                before_summary=before_summary,
+                after_summary=after_summary,
+                before_score=judged_before.score if judged_before else None,
+                after_score=judged_after.score if judged_after else None,
+                before_reason=judged_before.reason if judged_before else None,
+                after_reason=judged_after.reason if judged_after else None,
+                in_holdout=bool(example and example.split == SPLIT_HOLDOUT),
+            )
+        )
+
+    diffs.sort(key=lambda diff: (_CHANGE_ORDER[diff.change], diff.example_id))
+    return tuple(diffs[:limit]) if limit is not None else tuple(diffs)
+
+
+def comparison_payload(comparison: Comparison, diffs: Sequence[OutputDiff] = ()) -> dict[str, Any]:
+    """Report-shaped view of one comparison, tiers kept separate."""
+    return {
+        "baseline": {
+            "run_id": comparison.baseline.run_id,
+            "prompt_id": comparison.baseline.prompt_id,
+            "prompt_hash": comparison.baseline.prompt_hash,
+            "model_snapshot": comparison.baseline.model_snapshot,
+            "judge_snapshot": comparison.baseline.judge_snapshot,
+            "git_sha": comparison.baseline.git_sha,
+        },
+        "candidate": {
+            "run_id": comparison.candidate.run_id,
+            "prompt_id": comparison.candidate.prompt_id,
+            "prompt_hash": comparison.candidate.prompt_hash,
+            "model_snapshot": comparison.candidate.model_snapshot,
+            "judge_snapshot": comparison.candidate.judge_snapshot,
+            "git_sha": comparison.candidate.git_sha,
+        },
+        "alpha": comparison.alpha,
+        "power": comparison.power,
+        "caveats": [
+            {
+                "code": caveat.code,
+                "severity": caveat.severity,
+                "scope": caveat.scope,
+                "message": caveat.message,
+            }
+            for caveat in comparison.caveats
+        ],
+        "tier1": [
+            {
+                "grader": item.grader_name,
+                "tier": item.tier,
+                "n_pairs": item.result.n_pairs,
+                "test": item.result.test,
+                "both_pass": item.result.both_pass,
+                "newly_broken": item.result.newly_broken,
+                "newly_fixed": item.result.newly_fixed,
+                "both_fail": item.result.both_fail,
+                "baseline_pass_rate": item.result.baseline_pass_rate,
+                "candidate_pass_rate": item.result.candidate_pass_rate,
+                "delta_pass_rate": item.result.delta_pass_rate,
+                "delta_cases": item.result.delta_cases,
+                "p_value": item.result.p_value,
+                "discordant_rate": item.result.discordant_rate,
+                "odds_ratio": item.result.odds_ratio,
+                "underpowered": item.result.underpowered,
+                "min_flips_for_significance": item.result.min_flips_for_significance,
+                "newly_broken_ids": list(item.newly_broken),
+                "newly_fixed_ids": list(item.newly_fixed),
+                "remeasured_mde": (
+                    None
+                    if item.remeasured_mde is None
+                    else {
+                        "effect_pass_rate_points": item.remeasured_mde.effect_pass_rate_points,
+                        "discordant_rate": item.remeasured_mde.discordant_rate,
+                        "discordant_rate_source": item.remeasured_mde.discordant_rate_source,
+                        "note": item.remeasured_mde.note,
+                    }
+                ),
+                "exceeds_measured_noise_floor": (
+                    comparison.exceeds_tier1_noise()
+                    if item.grader_name == GRADER_CATEGORY
+                    else None
+                ),
+            }
+            for item in comparison.category
+        ],
+        "tier2": _tier2_payload(comparison),
+        "thresholds": {
+            "tier1_noise_span": comparison.thresholds.tier1_noise_span,
+            "tier1_stored_mde": comparison.thresholds.tier1_stored_mde,
+            "tier2_noise_span": comparison.thresholds.tier2_noise_span,
+            "tier2_stored_mde": comparison.thresholds.tier2_stored_mde,
+            "absent": list(comparison.thresholds.absent),
+        },
+        "flipped": [
+            {
+                "example_id": diff.example_id,
+                "change": diff.change,
+                "expected_category": diff.expected_category,
+                "acceptable_categories": list(diff.acceptable_categories),
+                "before": {
+                    "category": diff.before_category,
+                    "summary": diff.before_summary,
+                    "judged_score": diff.before_score,
+                    "judge_reason": diff.before_reason,
+                },
+                "after": {
+                    "category": diff.after_category,
+                    "summary": diff.after_summary,
+                    "judged_score": diff.after_score,
+                    "judge_reason": diff.after_reason,
+                },
+                "in_holdout": diff.in_holdout,
+            }
+            for diff in diffs
+        ],
+    }
+
+
+def _tier2_payload(comparison: Comparison) -> dict[str, Any] | None:
+    summary = comparison.summary
+    if summary is None:
+        return None
+    if summary.result is None:
+        return {
+            "grader": summary.grader_name,
+            "tier": summary.tier,
+            "absent_reason": summary.absent_reason,
+        }
+    result = summary.result
+    return {
+        "grader": summary.grader_name,
+        "tier": summary.tier,
+        "n": result.n,
+        "test": "paired bootstrap",
+        "resamples": result.resamples,
+        "baseline_mean": result.baseline_mean,
+        "candidate_mean": result.candidate_mean,
+        "mean_difference": result.mean_difference,
+        "ci_low": result.ci_low,
+        "ci_high": result.ci_high,
+        "confidence": result.confidence,
+        "p_value": result.p_value,
+        "standardised_effect": result.standardised_effect,
+        "excludes_zero": result.excludes_zero,
+        "cases_worse": summary.cases_worse,
+        "cases_better": summary.cases_better,
+        "largest_drops": [
+            {"example_id": name, "delta": delta} for name, delta in summary.largest_drops
+        ],
+        "exceeds_measured_noise_floor": comparison.exceeds_tier2_noise(),
+    }

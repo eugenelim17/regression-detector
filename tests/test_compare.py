@@ -7,16 +7,22 @@ for a comparison meaning anything are enforced per tier rather than globally,
 and that a changed rubric cannot be reported as a quality change.
 """
 
+import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from regressor.compare import (
+    CHANGE_BROKEN,
+    CHANGE_FIXED,
     GRADER_CATEGORY,
     GRADER_SUMMARY,
     SCOPE_TIER2,
     ComparisonError,
     compare_runs,
+    comparison_payload,
+    flipped_outputs,
     pair_grader,
     thresholds_from_report,
 )
@@ -30,7 +36,7 @@ from regressor.store import (
     connect,
     utc_now_iso,
 )
-from tests.factories import MODEL
+from tests.factories import MODEL, golden
 
 JUDGE = "gpt-4o-2024-08-06"
 RUBRIC = "r" * 64
@@ -501,3 +507,272 @@ def test_an_effect_inside_the_measured_floor_is_reported_as_such(store: Store) -
     seed_run(store, "worse", category=big, prompt_hash="d" * 64)
     louder = compare_runs(store, baseline_id="base", candidate_id="worse", report=report)
     assert louder.exceeds_tier1_noise() is True
+
+
+# --- per-case diff ----------------------------------------------------------
+
+
+def seed_outputs(
+    store: Store,
+    run_id: str,
+    *,
+    outputs: dict[str, tuple[str, str]],
+    passed: dict[str, bool],
+    scores: dict[str, float] | None = None,
+    reasons: dict[str, str] | None = None,
+    prompt_hash: str = "a" * 64,
+) -> None:
+    """Record a run whose rows carry real response bodies."""
+    store.start_run(
+        RunRecord(
+            run_id=run_id,
+            started_at=utc_now_iso(),
+            finished_at=None,
+            status="running",
+            prompt_id="v1_baseline",
+            prompt_hash=prompt_hash,
+            model_snapshot=MODEL,
+            judge_snapshot=JUDGE,
+            dataset_hash="b" * 64,
+            git_sha="deadbeef",
+            samples=1,
+            rubric_hash=RUBRIC,
+        )
+    )
+    rows: list[ResultRow] = []
+    for example_id, (category, summary) in outputs.items():
+        body = json.dumps({"category": category, "summary": summary})
+        rows.append(
+            replace(
+                row(run_id, example_id, GRADER_CATEGORY, score=0.0, passed=passed[example_id]),
+                score=1.0 if passed[example_id] else 0.0,
+                raw_output=body,
+            )
+        )
+        if scores and example_id in scores:
+            rows.append(
+                replace(
+                    row(run_id, example_id, GRADER_SUMMARY, score=scores[example_id], passed=True),
+                    raw_output=body,
+                    reason=(reasons or {}).get(example_id),
+                )
+            )
+    store.record_results(rows)
+    store.finish_run(run_id, STATUS_COMPLETE)
+
+
+def test_the_diff_shows_both_outputs_for_a_category_flip(store: Store) -> None:
+    """An aggregate cannot be acted on; the outputs can.
+
+    "tier 1 fell 8.3pp" says nothing about whether the prompt broke refund
+    emails or started answering in the wrong language.
+    """
+    seed_outputs(
+        store,
+        "base",
+        outputs={"gold_0001": ("billing", "Wants a refund for a duplicate charge.")},
+        passed={"gold_0001": True},
+        scores={"gold_0001": 5.0},
+    )
+    seed_outputs(
+        store,
+        "cand",
+        outputs={"gold_0001": ("general", "Has a question about their order.")},
+        passed={"gold_0001": False},
+        scores={"gold_0001": 2.0},
+        reasons={"gold_0001": "Loses the refund request entirely."},
+        prompt_hash="c" * 64,
+    )
+
+    comparison = compare_runs(store, baseline_id="base", candidate_id="cand")
+    diffs = flipped_outputs(
+        store,
+        comparison,
+        examples=[golden("gold_0001", expected="billing")],
+    )
+
+    assert len(diffs) == 1
+    diff = diffs[0]
+    assert diff.change == CHANGE_BROKEN
+    assert diff.expected_category == "billing"
+    assert diff.before_category == "billing"
+    assert diff.after_category == "general"
+    assert diff.category_changed is True
+    assert diff.before_summary == "Wants a refund for a duplicate charge."
+    assert diff.after_summary == "Has a question about their order."
+    assert (diff.before_score, diff.after_score) == (5.0, 2.0)
+    assert diff.after_reason == "Loses the refund request entirely."
+
+
+def test_the_diff_reports_fixes_as_well_as_breaks(store: Store) -> None:
+    """A change that breaks one case and repairs another is not neutral.
+
+    Its pass rate is flat, and reporting only the breaks would present a swap
+    of which inputs work as nothing having happened.
+    """
+    before = {
+        "gold_0001": ("billing", "A refund request."),
+        "gold_0002": ("general", "A vague question."),
+    }
+    after = {
+        "gold_0001": ("general", "A vague question."),
+        "gold_0002": ("technical", "The export button fails."),
+    }
+    seed_outputs(store, "base", outputs=before, passed={"gold_0001": True, "gold_0002": False})
+    seed_outputs(
+        store,
+        "cand",
+        outputs=after,
+        passed={"gold_0001": False, "gold_0002": True},
+        prompt_hash="c" * 64,
+    )
+
+    comparison = compare_runs(store, baseline_id="base", candidate_id="cand")
+    assert comparison.category[0].result.delta_cases == 0  # flat pass rate
+
+    diffs = flipped_outputs(
+        store,
+        comparison,
+        examples=[
+            golden("gold_0001", expected="billing"),
+            golden("gold_0002", expected="technical"),
+        ],
+    )
+    assert [diff.change for diff in diffs] == [CHANGE_BROKEN, CHANGE_FIXED]
+    assert diffs[0].example_id == "gold_0001"
+    assert diffs[1].example_id == "gold_0002"
+
+
+def test_a_category_flip_outranks_a_score_move_on_the_same_case(store: Store) -> None:
+    """The louder fact about a case wins its label."""
+    seed_outputs(
+        store,
+        "base",
+        outputs={"gold_0001": ("billing", "A refund request.")},
+        passed={"gold_0001": True},
+        scores={"gold_0001": 5.0},
+    )
+    seed_outputs(
+        store,
+        "cand",
+        outputs={"gold_0001": ("general", "Something else.")},
+        passed={"gold_0001": False},
+        scores={"gold_0001": 3.0},
+        prompt_hash="c" * 64,
+    )
+    comparison = compare_runs(store, baseline_id="base", candidate_id="cand")
+    diffs = flipped_outputs(store, comparison, examples=[golden("gold_0001", expected="billing")])
+    assert [diff.change for diff in diffs] == [CHANGE_BROKEN]
+
+
+def test_an_unparsable_response_still_renders_a_diff(store: Store) -> None:
+    """A run records failures rather than dropping them.
+
+    A diff that refused to render because one side failed to parse would hide
+    the most interesting case in the comparison.
+    """
+    seed_outputs(
+        store,
+        "base",
+        outputs={"gold_0001": ("billing", "A refund request.")},
+        passed={"gold_0001": True},
+    )
+    seed_outputs(
+        store,
+        "cand",
+        outputs={"gold_0001": ("billing", "A refund request.")},
+        passed={"gold_0001": False},
+        prompt_hash="c" * 64,
+    )
+    store.connection.execute(
+        "UPDATE results SET raw_output = ? WHERE run_id = 'cand'", ("not json at all",)
+    )
+    store.connection.commit()
+
+    comparison = compare_runs(store, baseline_id="base", candidate_id="cand")
+    diffs = flipped_outputs(store, comparison, examples=[golden("gold_0001", expected="billing")])
+    assert len(diffs) == 1
+    assert diffs[0].after_category is None
+    assert diffs[0].after_summary is None
+    assert diffs[0].before_category == "billing"
+
+
+def test_a_holdout_case_in_the_diff_is_marked(store: Store) -> None:
+    """Reading the holdout spends a budget that does not refill."""
+    seed_outputs(
+        store,
+        "base",
+        outputs={"gold_0001": ("billing", "A refund request.")},
+        passed={"gold_0001": True},
+    )
+    seed_outputs(
+        store,
+        "cand",
+        outputs={"gold_0001": ("general", "Something else.")},
+        passed={"gold_0001": False},
+        prompt_hash="c" * 64,
+    )
+    comparison = compare_runs(store, baseline_id="base", candidate_id="cand")
+    diffs = flipped_outputs(
+        store,
+        comparison,
+        examples=[golden("gold_0001", expected="billing", split="holdout")],
+    )
+    assert diffs[0].in_holdout is True
+
+
+def test_the_diff_limit_keeps_the_worst_cases(store: Store) -> None:
+    """Truncation must not drop a break in favour of an improvement."""
+    before = {f"gold_{index:04d}": ("billing", "A refund request.") for index in range(1, 6)}
+    after = {f"gold_{index:04d}": ("general", "Something else.") for index in range(1, 6)}
+    # gold_0001 breaks; the rest are fixed.
+    seed_outputs(
+        store,
+        "base",
+        outputs=before,
+        passed={"gold_0001": True, **{f"gold_{i:04d}": False for i in range(2, 6)}},
+    )
+    seed_outputs(
+        store,
+        "cand",
+        outputs=after,
+        passed={"gold_0001": False, **{f"gold_{i:04d}": True for i in range(2, 6)}},
+        prompt_hash="c" * 64,
+    )
+    comparison = compare_runs(store, baseline_id="base", candidate_id="cand")
+    examples = [golden(f"gold_{index:04d}", expected="billing") for index in range(1, 6)]
+    diffs = flipped_outputs(store, comparison, examples=examples, limit=1)
+    assert len(diffs) == 1
+    assert diffs[0].change == CHANGE_BROKEN
+
+
+def test_the_payload_carries_both_outputs_and_keeps_the_tiers_apart(store: Store) -> None:
+    seed_outputs(
+        store,
+        "base",
+        outputs={"gold_0001": ("billing", "A refund request.")},
+        passed={"gold_0001": True},
+        scores={"gold_0001": 5.0},
+    )
+    seed_outputs(
+        store,
+        "cand",
+        outputs={"gold_0001": ("general", "Something else.")},
+        passed={"gold_0001": False},
+        scores={"gold_0001": 2.0},
+        prompt_hash="c" * 64,
+    )
+    comparison = compare_runs(store, baseline_id="base", candidate_id="cand")
+    diffs = flipped_outputs(store, comparison, examples=[golden("gold_0001", expected="billing")])
+    payload = comparison_payload(comparison, diffs)
+
+    assert payload["tier1"][0]["newly_broken"] == 1
+    assert payload["tier1"][0]["newly_broken_ids"] == ["gold_0001"]
+    assert payload["tier2"] is not None
+    assert "delta_pass_rate" not in payload["tier2"]
+    assert payload["flipped"][0]["before"]["category"] == "billing"
+    assert payload["flipped"][0]["after"]["category"] == "general"
+    assert payload["flipped"][0]["before"]["judged_score"] == 5.0
+    # Serialisable as it stands: a report that needed massaging first is a
+    # report that will drift from the objects it describes.
+    json.dumps(payload)

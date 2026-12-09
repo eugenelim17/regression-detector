@@ -74,7 +74,9 @@ PROVENANCES: tuple[Provenance, ...] = ("authored", "derived_from_public_corpus")
 # authoring time, so no case lands in the holdout because of how it felt to
 # write.
 Split = Literal["dev", "holdout"]
-SPLITS: tuple[Split, ...] = ("dev", "holdout")
+SPLIT_DEV: Split = "dev"
+SPLIT_HOLDOUT: Split = "holdout"
+SPLITS: tuple[Split, ...] = (SPLIT_DEV, SPLIT_HOLDOUT)
 
 ID_PREFIX = "gold_"
 ID_WIDTH = 4
