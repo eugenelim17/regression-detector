@@ -13,6 +13,7 @@ from regressor.stats import (
     EXACT_MCNEMAR_MAX_DISCORDANT,
     MCNEMAR_CHI2,
     MCNEMAR_EXACT,
+    benjamini_hochberg,
     bootstrap_kappa_interval,
     bootstrap_se_of_mean,
     cohen_kappa,
@@ -706,3 +707,57 @@ def test_paired_bootstrap_refuses_an_unaligned_pair() -> None:
         paired_bootstrap_difference([1.0, 2.0], [1.0])
     with pytest.raises(ValueError, match="empty"):
         paired_bootstrap_difference([], [])
+
+
+# --- multiple comparisons ---------------------------------------------------
+
+
+def test_benjamini_hochberg_matches_a_hand_worked_example() -> None:
+    """Six p-values, worked through by hand.
+
+    Scaling each p by m/rank gives 0.006, 0.024, 0.078, 0.0615, 0.0504, 0.06.
+    The step-up procedure then takes a running minimum from the largest p
+    downwards, which pulls the third, fourth and fifth all down to 0.0504.
+    Omitting that step leaves 0.078 above 0.0615 - a larger adjusted value for
+    a smaller raw p, which inverts the ordering the method exists to respect.
+    """
+    correction = benjamini_hochberg([0.001, 0.008, 0.039, 0.041, 0.042, 0.06])
+    assert correction.q_values == pytest.approx((0.006, 0.024, 0.0504, 0.0504, 0.0504, 0.06))
+    assert correction.m == 6
+    assert correction.rejected == (True, True, False, False, False, False)
+
+
+def test_benjamini_hochberg_q_values_never_decrease_as_p_increases() -> None:
+    """The monotonicity the running minimum exists to guarantee.
+
+    Tested as a property over an awkward spread rather than one example,
+    because this is the step that is easy to drop and whose absence leaves
+    every other assertion about the correction still passing.
+    """
+    p_values = [0.001, 0.008, 0.039, 0.041, 0.042, 0.06, 0.2, 0.35, 0.9, 0.95]
+    correction = benjamini_hochberg(p_values)
+    ordered = [q for _, q in sorted(zip(p_values, correction.q_values, strict=True))]
+    assert ordered == sorted(ordered)
+
+
+def test_benjamini_hochberg_is_uniform_when_every_p_sits_on_the_line() -> None:
+    """p_i = i*alpha/m is the boundary case: every q equals alpha exactly."""
+    correction = benjamini_hochberg([0.01, 0.02, 0.03, 0.04, 0.05])
+    assert correction.q_values == pytest.approx((0.05,) * 5)
+
+
+def test_benjamini_hochberg_preserves_input_order() -> None:
+    """Callers zip q-values back against their own hypotheses."""
+    correction = benjamini_hochberg([0.6, 0.001, 0.3])
+    assert correction.q_values[1] < correction.q_values[2] < correction.q_values[0]
+    assert correction.q_values[0] == pytest.approx(0.6)
+
+
+def test_benjamini_hochberg_clips_at_one_and_handles_nothing() -> None:
+    assert all(q <= 1.0 for q in benjamini_hochberg([0.9, 0.95, 0.99]).q_values)
+    empty = benjamini_hochberg([])
+    assert empty.q_values == ()
+    assert empty.m == 0
+    assert empty.any_rejected is False
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        benjamini_hochberg([0.5, 1.5])
