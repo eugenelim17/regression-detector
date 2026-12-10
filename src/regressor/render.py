@@ -41,13 +41,21 @@ def _pp(value: float | None) -> str:
     return "—" if value is None else f"{value * 100:+.2f}pp"
 
 
-def _number(value: float | None, places: int) -> str:
+def _number(value: float | None, places: int, *, signed: bool = False) -> str:
     """A figure, or an em dash when it is genuinely absent.
 
     `None` here always means "not computed" - an untested slice, a tier with
     no pairs - never zero, so it must not render as one.
+
+    `signed` is off by default and must be asked for. An effect needs its sign,
+    because the direction is the whole finding; a p-value or a q-value is a
+    probability and can never be negative, so a leading `+` on one is noise in
+    a table meant to be read closely. The first version of this signed
+    everything, and printed `p = +1.0000` on a real pull request.
     """
-    return "—" if value is None else f"{value:+.{places}f}"
+    if value is None:
+        return "—"
+    return f"{value:+.{places}f}" if signed else f"{value:.{places}f}"
 
 
 def _floor_note(exceeds: bool | None) -> str:
@@ -158,7 +166,7 @@ def _markdown_details(document: Mapping[str, Any]) -> list[str]:
                 )
                 rows.append(
                     f"| `{row['name']}` | {tier['tier']} | {tier['n']} "
-                    f"| {_number(tier['effect'], 4)} "
+                    f"| {_number(tier['effect'], 4, signed=True)} "
                     f"| {_number(tier['p_value'], 4)} "
                     f"| {_number(tier['q_value'], 4)} | {flags} |"
                 )

@@ -304,3 +304,33 @@ def test_every_verdict_renders(verdict: str) -> None:
     doc = document(verdict=verdict)
     assert verdict in markdown_diff(doc)
     assert verdict in html_diff(doc)
+
+
+def test_a_p_value_is_never_rendered_with_a_sign() -> None:
+    """A probability cannot be negative, so a leading `+` is noise.
+
+    An effect needs its sign - the direction is the finding - and the first
+    version of the markdown table signed everything, printing `p = +1.0000` on
+    a real pull request. The HTML and terminal renderings had it right, which
+    is the point worth remembering: a shared document stops three renderings
+    disagreeing about the data, not about how they format it.
+    """
+    text = markdown_diff(document())
+    slice_table = text[text.index("| slice |") :]
+    row = next(line for line in slice_table.splitlines() if "`slice:short`" in line)
+    cells = [cell.strip() for cell in row.strip("|").split("|")]
+    _, _, _, effect, p_value, q_value, _ = cells
+    # The effect keeps its sign.
+    assert effect == "-0.0900"
+    # The probabilities do not carry one.
+    assert p_value == "0.0200"
+    assert q_value == "0.1200"
+    assert "+" not in p_value
+    assert "+" not in q_value
+
+
+def test_every_rendering_formats_probabilities_the_same_way() -> None:
+    """The three renderings must agree on more than the numbers."""
+    doc = document()
+    assert "+0.0200" not in markdown_diff(doc)
+    assert "+0.0200" not in html_diff(doc)
