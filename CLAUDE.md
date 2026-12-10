@@ -884,6 +884,21 @@ the email text of every changed case, which is this repository's own authored
 prose and already public in `data/golden/`; no raw corpus row is committed
 anywhere here, and if that ever changes, that workflow is what has to change.
 
+`git_sha` no longer counts untracked files toward the `-dirty` suffix, which is
+the same line `git describe --dirty` draws. The old bare `git status
+--porcelain` marked **every** CI run dirty from a pristine checkout, because
+the workflows write `baseline-prompts/` and `.ci/` into the working tree before
+the run - so the suffix fired on 100% of runs and the published report carried
+it on both sides of every comparison. A marker that always fires carries no
+information, which is the argument `policy.py` already makes for not warning on
+a dirty tree at all. The narrowing has a real cost worth stating: a new
+*untracked* source file that a run imports no longer registers. That is a
+smaller hole than an unreadable marker.
+
+The behaviour was already tested - clean, modified, and outside a checkout -
+but not for untracked files, which is precisely the case that mattered. The new
+test fails against the old implementation, checked by reverting it.
+
 The baseline pointer was re-promoted from a clean tree after the session, to
 run_20261210T211917Z_e41ce4 at sha 913a285e - the previous pointer carried a
 `-dirty` suffix, which by this project's own rule means its sha did not name

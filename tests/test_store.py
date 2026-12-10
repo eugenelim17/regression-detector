@@ -349,6 +349,41 @@ def test_git_sha_marks_a_dirty_tree(tmp_path: Path) -> None:
     assert dirty == f"{clean}-dirty"
 
 
+@pytest.mark.skipif(which("git") is None, reason="git is not installed")
+def test_git_sha_ignores_untracked_files(tmp_path: Path) -> None:
+    """The case the test above leaves out, and the one that mattered.
+
+    Counting untracked files marked every CI run dirty from a pristine
+    checkout, because the workflows write `baseline-prompts/` and `.ci/` into
+    the working tree before the run. A marker that fires on 100% of runs
+    carries no information - the same argument `policy.py` makes for not
+    warning on a dirty tree at all - so the check now looks at tracked
+    modifications only, which is where `git describe --dirty` draws the line.
+    """
+    git = which("git")
+    assert git is not None
+
+    def run(*args: str) -> None:
+        subprocess.run(  # noqa: S603
+            [git, *args], cwd=tmp_path, check=True, capture_output=True
+        )
+
+    run("init", "-q")
+    run("config", "user.email", "tester@example.com")
+    run("config", "user.name", "Tester")
+    (tmp_path / "file.txt").write_text("one", encoding="utf-8")
+    run("add", "-A")
+    run("commit", "-qm", "first")
+
+    (tmp_path / "scratch.json").write_text("{}", encoding="utf-8")
+    (tmp_path / ".ci").mkdir()
+    (tmp_path / ".ci" / "report.html").write_text("<!doctype html>", encoding="utf-8")
+
+    recorded = git_sha(tmp_path)
+    assert recorded is not None
+    assert not recorded.endswith("-dirty")
+
+
 def test_git_sha_outside_a_checkout_is_none(tmp_path: Path) -> None:
     assert git_sha(tmp_path) is None
 

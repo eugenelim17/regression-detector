@@ -162,12 +162,26 @@ def new_run_id() -> str:
 
 
 def git_sha(root: Path | None = None) -> str | None:
-    """The commit the run was made from, suffixed `-dirty` if the tree is not clean.
+    """The commit the run was made from, suffixed `-dirty` if tracked files differ.
 
     The suffix is the point. This whole system exists to attribute a score
-    change to a committed cause, and a bare sha recorded from a dirty tree
+    change to a committed cause, and a bare sha recorded from a modified tree
     names a commit whose contents are not what actually ran - which is the one
     failure mode that makes a report confidently wrong.
+
+    **Untracked files do not count**, which is a deliberate narrowing and the
+    same rule `git describe --dirty` follows. The first version counted them,
+    via a bare `git status --porcelain`, and the result was that every CI run
+    marked itself dirty from a pristine checkout: the workflows write
+    `baseline-prompts/` and `.ci/` into the working tree before the run, so the
+    marker fired on 100% of runs. A signal that always fires carries no
+    information, which is the same argument `policy.py` makes for not warning
+    on a dirty tree at all.
+
+    The cost of the narrowing is real and worth stating: a new *untracked*
+    source file that the run imports would not register here. That is a
+    narrower hole than the one it replaces - an unreadable marker - and it is
+    the convention every other tool in this space uses.
 
     Returns None outside a checkout or without git, which is a legitimate state
     (a container run from a tarball) rather than an error.
@@ -198,7 +212,8 @@ def git_sha(root: Path | None = None) -> str | None:
     sha = run("rev-parse", "HEAD")
     if not sha:
         return None
-    dirty = run("status", "--porcelain")
+    # --untracked-files=no: see the docstring. Tracked modifications only.
+    dirty = run("status", "--porcelain", "--untracked-files=no")
     return f"{sha}-dirty" if dirty else sha
 
 
