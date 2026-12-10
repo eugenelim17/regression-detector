@@ -37,6 +37,10 @@ system_prompt: |
   When an email touches more than one area, categorise it by what the sender is
   actually asking you to do, not by everything it mentions.
 
+  Choose general only when none of the other three fit. An email about getting
+  into an account, about seats or permissions, or about administering a plan is
+  account even when it is phrased as a general question.
+
   The summary must be a single sentence that states the concrete ask or problem
   and keeps any identifier the sender gave, such as an invoice number, order id,
   or error code. Do not greet, do not restate the category, and do not
