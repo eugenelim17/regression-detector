@@ -1,4 +1,4 @@
-"""Tests for the markdown and HTML renderings of a comparison.
+"""Tests for the markdown rendering, and for the agreement between renderings.
 
 These format; they do not compute. So what is worth testing is that they
 format the right thing, and in particular that an absent figure stays absent:
@@ -8,12 +8,12 @@ measurement.
 """
 
 import json
-import re
 from typing import Any
 
 import pytest
 
-from regressor.render import COMMENT_MARKER, html_diff, markdown_diff
+from regressor.render import COMMENT_MARKER, markdown_diff
+from regressor.report import render_report
 
 
 def document(**overrides: Any) -> dict[str, Any]:
@@ -228,82 +228,32 @@ def test_the_noise_floor_clamp_is_quoted_when_it_fires() -> None:
     assert "## ⚠️ WARN" in text
 
 
-# --- html -------------------------------------------------------------------
-
-
-def test_the_html_page_is_self_contained() -> None:
-    """An artifact is opened from a filesystem, often long after the build.
-
-    Anything fetched over the network would render differently or not at all.
-    """
-    page = html_diff(document())
-    assert page.startswith("<!doctype html>")
-    assert "<style>" in page
-    assert "http://" not in page
-    assert "https://" not in page
-    assert "<script" not in page
-
-
-def test_the_html_page_escapes_the_model_output() -> None:
-    """Summaries are model output and go into HTML; they are not markup.
-
-    A summary containing a tag would otherwise break the page at best and
-    inject into it at worst.
-    """
-    doc = document()
-    doc["comparison"]["flipped"][0]["after"]["summary"] = "<script>alert('x')</script> & \"quoted\""
-    page = html_diff(doc)
-    assert "<script>alert" not in page
-    assert "&lt;script&gt;alert" in page
-    assert "&amp;" in page
-
-
-def test_the_html_page_carries_the_verdict_and_both_tiers() -> None:
-    page = html_diff(document())
-    assert 'class="verdict block"' in page
-    assert "BLOCK" in page
-    assert "category_match" in page
-    assert "summary_quality" in page
-    assert "gold_0003" in page
-    assert "Benjamini-Hochberg across 12 tier-1" in page
-
-
-def test_the_html_page_marks_a_changed_identity_field() -> None:
-    """A reader has to see which of prompt, model, judge or rubric moved."""
-    page = html_diff(document())
-    rows = re.findall(r"<tr><td>(\w[\w ]*)</td><td( style=\"font-weight:600\")?>", page)
-    changed = {label for label, bold in rows if bold}
-    assert "prompt" in changed
-    assert "prompt hash" in changed
-    assert "model" not in changed
-
-
 def test_both_renderings_accept_a_document_with_no_slices() -> None:
     """`--no-slices` is a supported way to run a comparison."""
     doc = document(slices=None)
     assert "Per slice" not in markdown_diff(doc)
-    assert "Per slice" not in html_diff(doc)
+    assert "Slice analysis was not run" in render_report(doc)
 
 
 def test_both_renderings_survive_a_round_trip_through_json() -> None:
     """CI writes the document to a file and renders it elsewhere."""
     doc = json.loads(json.dumps(document()))
     assert markdown_diff(doc)
-    assert html_diff(doc)
+    assert render_report(doc)
 
 
 def test_a_holdout_case_is_marked_in_both_renderings() -> None:
     doc = document()
     doc["comparison"]["flipped"][0]["in_holdout"] = True
     assert "holdout" in markdown_diff(doc)
-    assert "holdout" in html_diff(doc)
+    assert "holdout" in render_report(doc)
 
 
 @pytest.mark.parametrize("verdict", ["PASS", "WARN", "BLOCK"])
 def test_every_verdict_renders(verdict: str) -> None:
     doc = document(verdict=verdict)
     assert verdict in markdown_diff(doc)
-    assert verdict in html_diff(doc)
+    assert verdict in render_report(doc)
 
 
 def test_a_p_value_is_never_rendered_with_a_sign() -> None:
@@ -333,4 +283,4 @@ def test_every_rendering_formats_probabilities_the_same_way() -> None:
     """The three renderings must agree on more than the numbers."""
     doc = document()
     assert "+0.0200" not in markdown_diff(doc)
-    assert "+0.0200" not in html_diff(doc)
+    assert "+0.0200" not in render_report(doc)

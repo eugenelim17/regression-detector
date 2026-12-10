@@ -19,9 +19,11 @@ uv run pytest
 Status: complete and running in CI. The dataset is authored and locked, the
 instruments are calibrated, a candidate run is compared against a pinned
 baseline and gated on the result — on pull requests and on every push to main
-— and a confirmed regression is posted to Slack. The gate explains itself on
-the terminal, as JSON, as a pull request comment, as an uploaded HTML report
-and as a Block Kit message, all rendered from one document.
+— a confirmed regression is posted to Slack, and the full report is published
+to GitHub Pages. The gate explains itself five ways — the terminal, JSON, a
+pull request comment, a Block Kit message and a static HTML page — all
+rendered from one document, so no two of them can disagree about what
+happened.
 
 ## The golden dataset
 
@@ -391,6 +393,7 @@ in-progress runs on the same ref, and pass `--budget-usd`.
 | `pr-smoke` | PRs touching `prompts/**` or `src/**` | tier 1 only, no judge. Posts the comparison as a PR comment | $0.025 measured |
 | `main-eval` | push to `main` | both tiers, judged. Uploads the run log and an HTML report, and alerts Slack on a confirmed regression. **A BLOCK fails the job** | ~$0.18 |
 | `nightly` | manual (`workflow_dispatch`) | 5 samples for variance, plus a fresh noise floor checked against the committed one | ~$1.40, estimated — never run |
+| `gh-pages` | after `main eval` | nothing — publishes the report that run already produced | free |
 
 `nightly` is deliberately not scheduled. Its `schedule` trigger is commented
 out, because it is the expensive one and a schedule nobody switched on
@@ -587,3 +590,75 @@ every stored document and every threshold comparison already used the
 proportion, and `tests/test_slices.py` now pins the label to the unit the
 policy derives its tier-1 thresholds in.
 
+## The published report
+
+One self-contained HTML page, rendered from a Jinja2 template and published to
+GitHub Pages after every push to `main`. No CDN, no font, no stylesheet, no
+script, and the trend chart is inline SVG rather than a charting library — the
+page is opened from a filesystem or a static host long after the build, which
+is when a network dependency renders differently or not at all.
+
+**The calibration panel is above the results.** This is the one layout
+decision worth arguing about, and it is not decoration. A page that led with
+87.5% invites a reader to compare it with some other project's 91% and
+conclude something; the only honest reading of a pass rate here is against
+this dataset's own noise floor, its own minimum detectable effect, and a judge
+that agrees with a human at κ = 0.573. Those four numbers decide what every
+figure below them is allowed to mean, so the page makes you read them first.
+
+An instrument nobody has measured says so, and names the command that would
+fix it:
+
+```
+Judge vs. human        0.5733     95% CI [0.326, 0.784]   quadratic kappa · n=41
+Annotator vs. annotator 0.6718    95% CI [0.394, 0.893]   unweighted kappa · n=30
+Tier-1 noise floor     2.08pp     span over 10 repeats, sd 0.0073
+Tier-2 MDE             0.3137     smallest change detectable at 80% power
+```
+
+Then the run metadata — both model snapshots, the prompt hash, the rubric
+hash, the dataset hash, the git sha, with every field that differs between the
+two runs in bold, because a delta can only be attributed to one variable at a
+time and more than one bold row is itself a caveat on everything below it.
+Then the verdict, the per-tier statistics, the trend, the per-slice table with
+its FDR-corrected q-values, and last the changed cases with both outputs and
+the judge's reasoning.
+
+### The band is the point of the chart
+
+The trend plots tier-1 pass rate over the last 30 runs, with the measured
+noise floor as a shaded band around the **baseline's** pass rate — not around
+zero, and not around the latest run. A point inside the band is a run this
+instrument cannot distinguish from what is pinned, which is the question a
+reader of a trend line is actually asking. A plain line would invite them to
+read a one-case wiggle as a decline, and on this dataset a one-case wiggle is
+exactly what two identical runs produce.
+
+The y-axis is scaled to the data rather than to 0–100%: a fixed axis flattens
+a 2-point band and a 4-point regression into the same invisible wobble, which
+is the one distinction the chart exists to make. Only completed `kind=eval`
+runs over a single `dataset_hash` are plotted, so a noise-floor repeat cannot
+make the line part picture of the prompt and part picture of the instrument.
+
+Two CI consequences came out of building it. The run log is per-machine and
+gitignored, so a fresh checkout has two runs and the published chart would
+have been permanently empty — `main-eval` now carries `.regressor/runs.db`
+between runs in the Actions cache. That is only sound because **both** sides
+now pass `--no-cache`: a restored log brings the response cache with it, and a
+baseline served from cache would replay stored answers instead of drawing
+independently, which is precisely what the σ√2 threshold assumes it does not
+do. Before this, the baseline side was independent only because the log
+happened to be empty in CI — an assumption nobody had written down.
+
+### Publishing measures nothing
+
+`gh-pages.yml` runs after `main eval` and publishes the page that run already
+produced, downloaded from its own artifact. Re-rendering there would spend
+$0.18 to report on a *different* pair of runs from the one the gate decided
+on, so the published page would disagree with the build that passed or failed.
+A report is a rendering of a measurement, never a second measurement.
+
+It publishes to the `gh-pages` branch rather than through the Pages deployment
+action because a branch is readable: what is published is a commit you can
+diff and revert, the same reason `data/baseline.json` and `policy.json` are
+committed files rather than derived state.

@@ -1,0 +1,401 @@
+{#
+  The published report. One file, no network: inline CSS, inline SVG, no
+  script, no font. See report.py for why.
+
+  Section order is deliberate. The calibration panel is first because the
+  reliability of the instrument decides what every number below it is allowed
+  to mean - a pass rate read without its noise floor is a number anybody can
+  draw a conclusion from and nobody can defend. The trend sits directly under
+  the per-tier statistics because it plots the same quantity over time, and
+  the changed cases go last because they are the longest section and the only
+  one a reader scrolls to deliberately.
+
+  Autoescaping is on. Every value interpolated below is data - model output,
+  email text, a judge's prose - and none of it is markup.
+#}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>regressor — {{ verdict }} — {{ comparison.candidate.run_id }}</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --rule: #8883;
+  --muted: #6b7280;
+  --pass: #1a7f37;
+  --warn: #9a6700;
+  --block: #cf222e;
+  --band: #1f6feb24;
+}
+* { box-sizing: border-box; }
+body {
+  font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  margin: 0 auto; max-width: 68rem; padding: 2rem 1.25rem 4rem;
+}
+h1 { font-size: 1.6rem; margin: 0 0 .3rem; letter-spacing: -.01em; }
+h2 {
+  font-size: 1.05rem; margin: 2.4rem 0 .6rem; padding-bottom: .35rem;
+  border-bottom: 1px solid var(--rule); text-transform: uppercase;
+  letter-spacing: .06em;
+}
+h3 { font-size: .95rem; margin: 1.4rem 0 .4rem; }
+p { margin: .5rem 0; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .86em; }
+table { border-collapse: collapse; width: 100%; margin: .7rem 0; font-size: .92rem; }
+th, td { border-bottom: 1px solid var(--rule); padding: .42rem .55rem; text-align: left; }
+th { font-weight: 600; font-size: .82rem; text-transform: uppercase; letter-spacing: .04em; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); font-size: .88rem; }
+.verdict {
+  display: inline-block; padding: .35rem .8rem; border-radius: .4rem;
+  font-weight: 700; letter-spacing: .05em;
+}
+.verdict.pass { background: #1a7f371a; color: var(--pass); }
+.verdict.warn { background: #9a67001a; color: var(--warn); }
+.verdict.block { background: #cf222e1a; color: var(--block); }
+.panel {
+  display: grid; gap: .8rem; margin: .9rem 0;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+}
+.instrument { border: 1px solid var(--rule); border-radius: .5rem; padding: .7rem .8rem; }
+.instrument .label {
+  font-size: .76rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted);
+}
+.instrument .value { font-size: 1.5rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.instrument .value.absent { font-size: .95rem; font-weight: 600; color: var(--warn); }
+.instrument .ci { font-size: .82rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.instrument .detail { font-size: .8rem; color: var(--muted); margin-top: .35rem; }
+.case { border: 1px solid var(--rule); border-left-width: 3px; border-radius: .4rem;
+        padding: .65rem .85rem; margin: .7rem 0; }
+.case.broke { border-left-color: var(--block); }
+.case.fixed { border-left-color: var(--pass); }
+.case .email { color: var(--muted); font-size: .86rem; margin: .3rem 0 .5rem; }
+.before { color: var(--block); }
+.after { color: var(--pass); }
+blockquote {
+  border-left: 3px solid var(--rule); margin: .8rem 0; padding: .2rem 0 .2rem .9rem;
+}
+.chart { width: 100%; height: auto; }
+.chart .band { fill: var(--band); }
+.chart .centre { stroke: #1f6feb; stroke-width: 1; stroke-dasharray: 4 3; }
+.chart .axis { stroke: var(--rule); stroke-width: 1; }
+.chart .line { fill: none; stroke: currentColor; stroke-width: 1.6; }
+.chart .dot { fill: currentColor; }
+.chart .dot.baseline { fill: #1f6feb; }
+.chart .dot.candidate { fill: var(--block); }
+.chart text { font-size: 11px; fill: var(--muted); }
+.flag { font-size: .78rem; color: var(--warn); }
+footer { margin-top: 3rem; padding-top: .8rem; border-top: 1px solid var(--rule); }
+</style>
+</head>
+<body>
+
+<h1>Regression report</h1>
+<p>
+  <span class="verdict {{ verdict | lower }}">{{ verdict }}</span>
+  <span class="muted">
+    candidate <code>{{ comparison.candidate.run_id }}</code>
+    · generated {{ generated_at }}
+  </span>
+</p>
+
+{# ---- the instruments, before any result ---- #}
+<h2>Calibration</h2>
+<p class="muted">
+  Measured properties of the measuring apparatus, not of the feature. They are
+  first because they decide what every number below is allowed to mean: a
+  change smaller than a tier's noise floor cannot be told from two identical
+  runs, and a change smaller than its minimum detectable effect cannot be told
+  from zero.
+</p>
+{% if calibration %}
+<div class="panel">
+  {% for instrument in calibration %}
+  <div class="instrument">
+    <div class="label">{{ instrument.label }}</div>
+    {% if instrument.value is not none %}
+      <div class="value">
+        {% if instrument.unit == "pass-rate proportion" %}
+          {{ instrument.value | pp_magnitude }}
+        {% else %}
+          {{ instrument.value | number(4) }}
+        {% endif %}
+      </div>
+      {% if instrument.ci_low is not none %}
+      <div class="ci">
+        95% CI [{{ instrument.ci_low | number(3) }}, {{ instrument.ci_high | number(3) }}]
+      </div>
+      {% endif %}
+      <div class="ci">
+        {{ instrument.unit }}{% if instrument.n %} · n={{ instrument.n }}{% endif %}
+      </div>
+    {% else %}
+      <div class="value absent">not measured</div>
+      <div class="ci">{{ instrument.unmeasured_reason }}</div>
+      {% if instrument.next_step %}
+      <div class="ci"><code>{{ instrument.next_step }}</code></div>
+      {% endif %}
+    {% endif %}
+    {% if instrument.detail %}<div class="detail">{{ instrument.detail }}</div>{% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<p class="muted">No calibration record was supplied with this comparison.</p>
+{% endif %}
+
+{# ---- what produced these scores ---- #}
+<h2>Run metadata</h2>
+<p class="muted">
+  Bold marks a field that differs between the two runs. A delta can only be
+  attributed to one variable at a time, so more than one bold row is itself a
+  caveat on everything below.
+</p>
+<table>
+  <tr><th></th><th>baseline</th><th>candidate</th></tr>
+  {% for label, key in [
+      ("run", "run_id"), ("started", "started_at"),
+      ("prompt", "prompt_id"), ("prompt hash", "prompt_hash"),
+      ("model snapshot", "model_snapshot"), ("judge snapshot", "judge_snapshot"),
+      ("rubric hash", "rubric_hash"), ("dataset hash", "dataset_hash"),
+      ("git sha", "git_sha")
+  ] %}
+  {% set left = comparison.baseline.get(key) %}
+  {% set right = comparison.candidate.get(key) %}
+  <tr>
+    <td>{{ label }}</td>
+    <td{% if left != right %} style="font-weight:600"{% endif %}><code>{{ left }}</code></td>
+    <td{% if left != right %} style="font-weight:600"{% endif %}><code>{{ right }}</code></td>
+  </tr>
+  {% endfor %}
+</table>
+
+{# ---- the decision ---- #}
+<h2>Verdict</h2>
+{% set shown = reasons | rejectattr("verdict", "equalto", "PASS") | list %}
+{% if shown %}
+<ul>
+  {% for reason in shown %}
+  <li><strong>{{ reason.verdict }}</strong> {{ reason.message }}</li>
+  {% endfor %}
+</ul>
+{% else %}
+<p>Nothing in this comparison argued for anything worse than PASS.</p>
+{% endif %}
+{% for held in noise_floor_held %}
+<blockquote><strong>Noise floor held.</strong> {{ held }}</blockquote>
+{% endfor %}
+{% if comparison.caveats %}
+<h3>Caveats</h3>
+<ul class="muted">
+  {% for caveat in comparison.caveats %}
+  <li><code>{{ caveat.code }}</code>
+    {%- if caveat.scope != "both" %} [{{ caveat.scope }}]{% endif %} — {{ caveat.message }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+{# ---- the statistics, tier by tier, never combined ---- #}
+<h2>Per tier</h2>
+<table>
+  <tr>
+    <th>tier</th><th>grader</th><th class="num">n</th><th class="num">baseline</th>
+    <th class="num">candidate</th><th class="num">effect</th><th class="num">p</th>
+    <th>vs. noise floor</th>
+  </tr>
+  {% for tier in comparison.tier1 %}
+  <tr>
+    <td>{{ tier.tier }}</td>
+    <td><code>{{ tier.grader }}</code></td>
+    <td class="num">{{ tier.n_pairs }}</td>
+    <td class="num">{{ tier.baseline_pass_rate | percent }}</td>
+    <td class="num">{{ tier.candidate_pass_rate | percent }}</td>
+    <td class="num">{{ tier.delta_pass_rate | pp }} ({{ tier.delta_cases }})</td>
+    <td class="num">{{ tier.p_value | number(4) }}</td>
+    <td>{{ tier.exceeds_measured_noise_floor | floor_note }}</td>
+  </tr>
+  {% endfor %}
+  {% if comparison.tier2 and comparison.tier2.get("n") is not none %}
+  {% set tier2 = comparison.tier2 %}
+  <tr>
+    <td>{{ tier2.tier }}</td>
+    <td><code>{{ tier2.grader }}</code></td>
+    <td class="num">{{ tier2.n }}</td>
+    <td class="num">{{ tier2.baseline_mean | number(3) }}</td>
+    <td class="num">{{ tier2.candidate_mean | number(3) }}</td>
+    <td class="num">{{ tier2.mean_difference | points }} pts</td>
+    <td class="num">{{ tier2.p_value | number(4) }}</td>
+    <td>{{ tier2.exceeds_measured_noise_floor | floor_note }}</td>
+  </tr>
+  {% endif %}
+</table>
+{% if comparison.tier1 %}
+{% for tier in comparison.tier1 %}
+<p class="muted">
+  <code>{{ tier.grader }}</code>: b={{ tier.newly_broken }} newly broken,
+  c={{ tier.newly_fixed }} newly fixed, discordant rate
+  {{ tier.get("discordant_rate") | number(4) }} measured from this pair.
+  {% if tier.get("underpowered") %}
+  Fewer than the {{ tier.min_flips_for_significance }} one-directional flips needed to
+  reach significance at any n.
+  {% endif %}
+</p>
+{% endfor %}
+{% endif %}
+{% if comparison.tier2 and comparison.tier2.get("ci_low") is not none %}
+<p class="muted">
+  Tier-2 {{ (comparison.tier2.confidence * 100) | round | int }}% CI on the mean difference:
+  [{{ comparison.tier2.ci_low | points }}, {{ comparison.tier2.ci_high | points }}]
+  over {{ "{:,}".format(comparison.tier2.resamples) }} resamples;
+  {{ comparison.tier2.cases_worse }} case(s) worse, {{ comparison.tier2.cases_better }} better.
+</p>
+{% elif comparison.tier2 and comparison.tier2.get("absent_reason") %}
+<p class="muted">Tier 2 not compared: {{ comparison.tier2.absent_reason }}</p>
+{% endif %}
+
+{# ---- the same quantity, over time ---- #}
+<h2>Tier-1 pass rate over the last {{ trend.limit if trend else 30 }} runs</h2>
+{% if chart %}
+<p class="muted">
+  The shaded band is the measured noise floor drawn around the baseline's pass
+  rate. A point inside it is a run this instrument cannot distinguish from the
+  baseline, however far the line appears to move.
+</p>
+<svg class="chart" viewBox="0 0 {{ chart.width }} {{ chart.height }}"
+     role="img" aria-label="Tier-1 pass rate over the last {{ chart.points | length }} runs">
+  {% if chart.band %}
+  <rect class="band" x="{{ chart.band.x }}" y="{{ chart.band.y }}"
+        width="{{ chart.band.width }}" height="{{ chart.band.height }}"></rect>
+  <line class="centre" x1="{{ chart.plot.left }}" y1="{{ chart.band.centre_y }}"
+        x2="{{ chart.plot.right }}" y2="{{ chart.band.centre_y }}"></line>
+  {% endif %}
+  {% for tick in chart.y_ticks %}
+  <line class="axis" x1="{{ chart.plot.left }}" y1="{{ tick.y }}"
+        x2="{{ chart.plot.right }}" y2="{{ tick.y }}" opacity="0.4"></line>
+  <text x="{{ chart.plot.left - 8 }}" y="{{ tick.y + 4 }}" text-anchor="end">{{ tick.label }}</text>
+  {% endfor %}
+  <line class="axis" x1="{{ chart.plot.left }}" y1="{{ chart.plot.bottom }}"
+        x2="{{ chart.plot.right }}" y2="{{ chart.plot.bottom }}"></line>
+  {% if chart.points | length > 1 %}
+  <polyline class="line" points="{{ chart.polyline }}"></polyline>
+  {% endif %}
+  {% for point in chart.points %}
+  <circle class="dot {{ point.role }}" cx="{{ point.x }}" cy="{{ point.y }}" r="3.4">
+    <title>{{ point.run_id }} · {{ point.prompt_id }} · {{ point.pass_rate | percent }} of {{ point.n }}</title>
+  </circle>
+  {% endfor %}
+  {% for tick in chart.x_ticks %}
+  <text x="{{ tick.x }}" y="{{ chart.plot.bottom + 18 }}" text-anchor="middle">{{ tick.label }}</text>
+  {% endfor %}
+</svg>
+<p class="muted">
+  {{ chart.points | length }} run(s) plotted, oldest left. Blue marks the baseline,
+  red the candidate. Only completed <code>kind=eval</code> runs over one dataset hash
+  are included: a noise-floor repeat is a deliberate duplicate, and plotting it would
+  make the line part picture of the prompt and part picture of the instrument.
+</p>
+{% if trend and trend.note %}
+<blockquote class="muted">{{ trend.note }}</blockquote>
+{% endif %}
+{% else %}
+<p class="muted">
+  No run history is available for this comparison, so there is no trend to draw. The
+  run log is per-machine and gitignored, which means a fresh checkout has none.
+</p>
+{% endif %}
+
+{# ---- the screening questions ---- #}
+<h2>Per slice</h2>
+{% if slices %}
+<p class="muted">
+  Benjamini-Hochberg across {{ slices.family_sizes.tier1 }} tier-1 and
+  {{ slices.family_sizes.tier2 }} tier-2 hypotheses, corrected separately. Slices are
+  pre-registered from the dataset alone, so no result here chose which question to ask.
+  q is the corrected p-value; read it, not p.
+</p>
+<table>
+  <tr>
+    <th>slice</th><th class="num">tier</th><th class="num">n</th><th class="num">effect</th>
+    <th class="num">p</th><th class="num">q</th><th></th>
+  </tr>
+  {% for row in slices.slices %}
+  {% for tier in row.tiers %}
+  <tr>
+    <td><code>{{ row.name }}</code>
+      {%- if row.identical_to %}
+      <span class="muted">(= {{ row.identical_to | join(", ") }})</span>
+      {%- endif %}</td>
+    <td class="num">{{ tier.tier }}</td>
+    <td class="num">{{ tier.n }}</td>
+    <td class="num">{{ tier.effect | number(4, signed=True) }}</td>
+    <td class="num">{{ tier.p_value | number(4) }}</td>
+    <td class="num">{{ tier.q_value | number(4) }}</td>
+    <td class="flag">
+      {%- if tier.underpowered_by_size %}n&lt;{{ slices.min_slice_n }}{% endif %}
+      {%- if tier.underpowered_by_flips %} few flips{% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+  {% endfor %}
+</table>
+{% for warning in slices.warnings %}
+<blockquote class="muted">{{ warning }}</blockquote>
+{% endfor %}
+{% else %}
+<p class="muted">Slice analysis was not run for this comparison.</p>
+{% endif %}
+
+{# ---- the only section that can be acted on ---- #}
+<h2>Changed cases</h2>
+<p class="muted">
+  Every section above is an aggregate, and an aggregate cannot be acted on: "tier 1 fell
+  4 points" says nothing about whether the prompt broke refund emails. Fixes are shown
+  beside breaks, because an edit that repairs six cases and breaks six has a flat pass
+  rate and is not a neutral change - it swapped which inputs work.
+</p>
+{% if flipped %}
+{% for case in flipped %}
+<div class="case {% if case.change == 'tier1_broken' %}broke{% elif case.change == 'tier1_fixed' %}fixed{% endif %}">
+  <p>
+    <code>{{ case.example_id }}</code> — {{ case.change }}
+    {%- if case.get("in_holdout") %} · <strong>holdout</strong>{% endif %}
+    <br>
+    <span class="muted">
+      expected <code>{{ case.expected_category }}</code>
+      {%- if (case.get("acceptable_categories") or []) | length > 1 %}
+      (also accepted: {{ (case.get("acceptable_categories") or []) | join(", ") }})
+      {%- endif %}
+      · judged {{ case.before.get("judged_score") | judged }} → {{ case.after.get("judged_score") | judged }}
+    </span>
+  </p>
+  {% if case.get("input_excerpt") %}
+  <p class="email">{{ case.get("input_excerpt") }}</p>
+  {% endif %}
+  <p class="before">− <code>{{ case.before.category }}</code> {{ case.before.summary }}</p>
+  <p class="after">+ <code>{{ case.after.category }}</code> {{ case.after.summary }}</p>
+  {% if case.after.get("judge_reason") %}
+  <p class="muted">judge: {{ case.after.get("judge_reason") }}</p>
+  {% endif %}
+</div>
+{% endfor %}
+{% else %}
+<p>No case changed verdict or judged score.</p>
+{% endif %}
+
+<footer class="muted">
+  <p>
+    Tiers are reported separately and never combined: a blended score lets a tier-1
+    accuracy drop hide behind a tier-2 gain. Thresholds come from the measured noise
+    floor in <code>reports/calibration.json</code>, and a change at or inside it cannot
+    fail a build however the policy is configured.
+  </p>
+  <p>
+    Rendered from the single document <code>regressor compare --json-out</code> writes,
+    which is also what the pull request comment and the Slack alert are rendered from.
+  </p>
+</footer>
+
+</body>
+</html>

@@ -952,3 +952,239 @@ def drift_payload(drifts: Sequence[FloorDrift]) -> dict[str, Any]:
             for drift in drifts
         ],
     }
+
+
+# --- the calibration panel --------------------------------------------------
+#
+# A presentation-shaped view of the four instruments, for the report that leads
+# with them. It lives here because this module owns the schema of
+# `reports/calibration.json`, and a second reader of that file in the renderer
+# would be a second place that has to learn what `unmeasured` means.
+#
+# Every field is optional and an absent one keeps its reason. That is the same
+# rule the sections themselves follow: a measurement nobody has taken is not a
+# zero, and a panel that rendered it as one would present an uncalibrated
+# instrument as a perfectly precise one.
+
+
+@dataclass(frozen=True)
+class Instrument:
+    """One measured property of the measuring apparatus."""
+
+    key: str
+    label: str
+    value: float | None
+    unit: str
+    detail: str
+    ci_low: float | None = None
+    ci_high: float | None = None
+    n: int | None = None
+    measured_at: str | None = None
+    unmeasured_reason: str | None = None
+    next_step: str | None = None
+
+    @property
+    def measured(self) -> bool:
+        return self.value is not None
+
+
+def _section_status(report: Mapping[str, Any], name: str) -> tuple[Mapping[str, Any], bool]:
+    section = report.get("sections", {}).get(name)
+    if not isinstance(section, Mapping):
+        return {}, False
+    return section, section.get("status") == STATUS_MEASURED
+
+
+def _absent(
+    key: str, label: str, unit: str, section: Mapping[str, Any], command: str
+) -> Instrument:
+    return Instrument(
+        key=key,
+        label=label,
+        value=None,
+        unit=unit,
+        detail="",
+        unmeasured_reason=str(section.get("reason") or "never measured"),
+        next_step=str(section.get("next_step") or command),
+    )
+
+
+def _kappa_instrument(
+    *, key: str, label: str, name: str, report: Mapping[str, Any], command: str, detail: str
+) -> Instrument:
+    section, measured = _section_status(report, name)
+    if not measured:
+        return _absent(key, label, "kappa", section, command)
+    agreement = section.get("agreement")
+    agreement = agreement if isinstance(agreement, Mapping) else {}
+    interval = agreement.get("kappa_ci")
+    interval = interval if isinstance(interval, Mapping) else {}
+    kappa = agreement.get("kappa")
+    if not isinstance(kappa, int | float):
+        # Measured, but undefined: two raters who both answered 5 to
+        # everything have perfect raw agreement and no kappa at all. The
+        # reason travels instead of a number.
+        return Instrument(
+            key=key,
+            label=label,
+            value=None,
+            unit="kappa",
+            detail=detail,
+            n=int(agreement["n"]) if isinstance(agreement.get("n"), int) else None,
+            measured_at=str(section.get("measured_at") or "") or None,
+            unmeasured_reason=str(agreement.get("undefined_reason") or "kappa is undefined here"),
+        )
+    return Instrument(
+        key=key,
+        label=label,
+        value=float(kappa),
+        unit=f"{agreement.get('weighting', 'unweighted')} kappa",
+        detail=detail,
+        ci_low=_optional_float(interval.get("low")),
+        ci_high=_optional_float(interval.get("high")),
+        n=int(agreement["n"]) if isinstance(agreement.get("n"), int) else None,
+        measured_at=str(section.get("measured_at") or "") or None,
+    )
+
+
+def _optional_float(value: Any) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def _floor_instrument(
+    *, key: str, label: str, grader: str, unit: str, report: Mapping[str, Any]
+) -> Instrument:
+    section, measured = _section_status(report, SECTION_NOISE_FLOOR)
+    if not measured:
+        return _absent(
+            key, label, unit, section, "uv run regressor calibrate noise-floor --prompt <id>"
+        )
+    graders = section.get("graders")
+    payload = graders.get(grader) if isinstance(graders, Mapping) else None
+    if not isinstance(payload, Mapping):
+        return _absent(
+            key, label, unit, section, "uv run regressor calibrate noise-floor --prompt <id>"
+        )
+    repeats = payload.get("repeats")
+    return Instrument(
+        key=key,
+        label=label,
+        value=_optional_float(payload.get("span")),
+        unit=unit,
+        detail=(
+            f"observed span over {repeats} repeats of one unchanged prompt with the cache "
+            f"off; sd {_optional_float(payload.get('sd')):.4f}"
+            if _optional_float(payload.get("sd")) is not None
+            else f"observed span over {repeats} repeats"
+        ),
+        n=int(repeats) if isinstance(repeats, int) else None,
+        measured_at=str(section.get("measured_at") or "") or None,
+    )
+
+
+def _mde_instrument(
+    *, key: str, label: str, tier_key: str, field: str, unit: str, report: Mapping[str, Any]
+) -> Instrument:
+    section, measured = _section_status(report, SECTION_MDE)
+    if not measured:
+        return _absent(key, label, unit, section, "uv run regressor calibrate mde")
+    tier = section.get(tier_key)
+    tier = tier if isinstance(tier, Mapping) else {}
+    power = section.get("power")
+    return Instrument(
+        key=key,
+        label=label,
+        value=_optional_float(tier.get(field)),
+        unit=unit,
+        detail=(
+            f"the smallest change detectable at {power:.0%} power by "
+            f"{tier.get('test', 'this test')}, n={tier.get('n')}"
+            if isinstance(power, int | float)
+            else str(tier.get("test", ""))
+        ),
+        n=int(tier["n"]) if isinstance(tier.get("n"), int) else None,
+        measured_at=str(section.get("measured_at") or "") or None,
+    )
+
+
+def calibration_panel(report: Mapping[str, Any]) -> tuple[Instrument, ...]:
+    """The four instruments, in the order the report leads with them.
+
+    Judge agreement first, because tier 2 cannot mean more than its judge
+    does; then annotator agreement, which is the ceiling on every tier-1
+    number; then the two floors and the two MDEs, which are what any delta
+    below has to be read against.
+    """
+    return (
+        _kappa_instrument(
+            key="judge_kappa",
+            label="Judge vs. human",
+            name=SECTION_JUDGE,
+            report=report,
+            command="uv run regressor label && uv run regressor calibrate judge",
+            detail=(
+                "quadratic-weighted, because the scores are ordinal and being one point out "
+                "is not the same mistake as being four points out"
+            ),
+        ),
+        _kappa_instrument(
+            key="annotator_kappa",
+            label="Annotator vs. annotator",
+            name=SECTION_ANNOTATORS,
+            report=report,
+            command=(
+                "uv run regressor dataset add --secondary, then "
+                "uv run regressor calibrate annotators"
+            ),
+            detail="the ceiling on every tier-1 number: the model cannot be scored above it",
+        ),
+        _floor_instrument(
+            key="tier1_floor",
+            label="Tier-1 noise floor",
+            grader="category_match",
+            unit="pass-rate proportion",
+            report=report,
+        ),
+        _floor_instrument(
+            key="tier2_floor",
+            label="Tier-2 noise floor",
+            grader="summary_quality",
+            unit="rubric points",
+            report=report,
+        ),
+        _mde_instrument(
+            key="tier1_mde",
+            label="Tier-1 MDE",
+            tier_key="tier1_category",
+            field="mde_pass_rate_points",
+            unit="pass-rate proportion",
+            report=report,
+        ),
+        _mde_instrument(
+            key="tier2_mde",
+            label="Tier-2 MDE",
+            tier_key="tier2_summary",
+            field="mde_rubric_points",
+            unit="rubric points",
+            report=report,
+        ),
+    )
+
+
+def panel_payload(instruments: Sequence[Instrument]) -> list[dict[str, Any]]:
+    return [
+        {
+            "key": instrument.key,
+            "label": instrument.label,
+            "value": instrument.value,
+            "unit": instrument.unit,
+            "detail": instrument.detail,
+            "ci_low": instrument.ci_low,
+            "ci_high": instrument.ci_high,
+            "n": instrument.n,
+            "measured_at": instrument.measured_at,
+            "unmeasured_reason": instrument.unmeasured_reason,
+            "next_step": instrument.next_step,
+        }
+        for instrument in instruments
+    ]

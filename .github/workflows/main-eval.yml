@@ -65,6 +65,29 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen
 
+      # Two pieces of state this job carries between runs, under a rolling key:
+      # the exact key never hits, `restore-keys` picks up the newest earlier
+      # one, and a miss is survivable in both cases.
+      #
+      # The alert log, because "a WARN two consecutive runs agree on" is a
+      # question about history. With no history a WARN reads as a first
+      # sighting and holds, which is the quiet direction to fail.
+      #
+      # The run log, because the report's trend chart plots the last 30 runs
+      # and a fresh checkout has two. Carrying it is only sound because both
+      # runs below pass --no-cache: a restored log brings the response cache
+      # with it, and a baseline served from cache would replay stored answers
+      # instead of drawing independently, which is exactly what the
+      # sigma * sqrt(2) threshold assumes it does not do.
+      - name: Restore the run log and the alert history
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .regressor/runs.db
+            .regressor/alerts.jsonl
+          key: regressor-state-${{ github.run_id }}
+          restore-keys: regressor-state-
+
       - name: Recover the pinned baseline's prompt
         id: pinned
         run: |
@@ -81,6 +104,7 @@ jobs:
             --from-baseline \
             --prompts-dir baseline-prompts \
             --split "$SPLIT" \
+            --no-cache \
             --budget-usd "$BUDGET_USD" \
             --emit-run-id .ci/baseline.id
           code=$?
@@ -115,19 +139,6 @@ jobs:
           code=$?
           set -e
           bash .github/exit-triage.sh "$code" "candidate run"
-
-      # The alert log is the only state `alert` carries between runs, and the
-      # two-consecutive-runs rule is a question about history. Restored before
-      # the comparison and saved after it, under a rolling key: the exact key
-      # never hits, `restore-keys` picks up the newest earlier one, and a miss
-      # is survivable - no recorded history means a WARN reads as a first
-      # sighting and holds, which is the quiet direction to fail.
-      - name: Restore the alert history
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .regressor/alerts.jsonl
-          key: regressor-alerts-${{ github.run_id }}
-          restore-keys: regressor-alerts-
 
       - name: Compare and gate
         id: compare
@@ -195,15 +206,19 @@ jobs:
           # work happened, the reporting did not.
           bash .github/exit-triage.sh "$code" "alerting"
 
-      - name: Save the alert history
+      - name: Save the run log and the alert history
         # Unconditionally, and after the alerter has written to it. Skipping
         # this on a failed build would lose the record of the run that warned,
-        # which is exactly the record the next run needs to confirm it.
+        # which is exactly the record the next run needs to confirm it - and
+        # the run log of the build that found something is the one most worth
+        # having in the next report's trend.
         if: always()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .regressor/alerts.jsonl
-          key: regressor-alerts-${{ github.run_id }}
+          path: |
+            .regressor/runs.db
+            .regressor/alerts.jsonl
+          key: regressor-state-${{ github.run_id }}
 
       - name: Upload the run log and the report
         # `always()` on purpose. The artifacts are most useful on the run that

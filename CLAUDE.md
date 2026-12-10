@@ -123,7 +123,11 @@ policy.json            # decision thresholds, committed so the gate changes
                        # only in a reviewed diff. Absent is also valid and
                        # means they track the latest measured noise floor
 .github/workflows/     # pr-smoke (tier 1 on a PR), main-eval (the judged
-                       # gate), nightly (variance and floor drift, disabled)
+                       # gate), nightly (variance and floor drift, disabled),
+                       # gh-pages (publishes main-eval's report, measures
+                       # nothing itself)
+src/regressor/templates/  # the Jinja2 report template. One file, no network:
+                       # inline CSS, inline SVG, no script, no font
 .github/exit-triage.sh # maps a regressor exit code to the right kind of
                        # build failure; carries the fail-open reasoning
 .regressor/alerts.jsonl # every alert evaluation and why it sent or did not.
@@ -181,6 +185,8 @@ uv run regressor compare <run_id>              # structured diff against the bas
 uv run regressor compare <run_id> --json       # the same diff as one document
 uv run regressor compare <run_id> --no-gate    # report without failing the build
 uv run regressor compare <run_id> --json-out report.json  # that document, as a file
+uv run regressor compare <run_id> --html reports/report.html  # the published page
+uv run regressor compare <run_id> --markdown comment.md       # the PR comment
 
 # Alert, from the document `compare --json-out` wrote. Never from a flag: the
 # webhook is read from $SLACK_WEBHOOK_URL and nowhere else.
@@ -823,6 +829,60 @@ in the proportion, and `policy.py` derives its tier-1 thresholds in that same
 unit, which is what lets a renderer convert for display knowing what it holds.
 The constant is now `UNIT_PASS_RATE_PROPORTION`, the terminal column says
 `proportion`, and a test pins the label to the policy's unit.
+
+Session 9 complete: the published report. `report.py` renders one
+self-contained HTML page from a Jinja2 template and publishes it to GitHub
+Pages, and it replaced the hand-built HTML in `render.py` rather than joining
+it: two hand-maintained renderings of one document is the duplication every
+other part of this project argues against, and the second one would have
+drifted on the first change to either.
+
+**The calibration panel is above the results, and that is the design.** A page
+that led with 87.5% invites a reader to compare it with some other project's
+91% and conclude something; the only honest reading of a pass rate here is
+against this dataset's own noise floor, its own minimum detectable effect, and
+a judge agreeing with a human at 0.573. Those four numbers decide what every
+figure below them is allowed to mean, so they are read first. An unmeasured
+instrument renders its reason and the command that would fix it - never a
+zero, which would present an uncalibrated instrument as a perfectly precise
+one.
+
+The trend chart is inline SVG rather than a charting library, for the reason
+there is no CDN link anywhere on the page: it is opened from a filesystem or a
+static host long after the build, which is when a network dependency renders
+differently or not at all. The shaded band is the measured noise floor drawn
+around the *baseline's* pass rate, not around zero and not around the latest
+run - a point inside it is a run this instrument cannot distinguish from what
+is pinned, which is the question a reader of a trend line is actually asking,
+and a plain line would invite them to read a one-case wiggle as a decline. The
+y-axis is scaled to the data: a fixed 0-100% axis flattens a 2-point band and
+a 4-point regression into the same invisible wobble, which is the one
+distinction the chart exists to make. Runs are filtered to completed
+`kind=eval` runs over one `dataset_hash`, so a noise-floor repeat cannot make
+the line part picture of the prompt and part picture of the instrument.
+
+Two consequences in CI were worth the change they forced. The run log is
+per-machine and gitignored, so a fresh checkout has two runs and the chart
+would have been permanently empty on the published page; `main-eval` now
+carries `.regressor/runs.db` between runs in the Actions cache. That is only
+sound because **both** sides now pass `--no-cache`: a restored log brings the
+response cache with it, and a baseline served from cache would replay stored
+answers rather than draw independently, which is precisely what the
+`sigma * sqrt(2)` threshold assumes it does not do. The baseline side was
+independent before only because the log happened to be empty in CI - an
+assumption that was never written down and would have failed silently.
+
+`gh-pages.yml` publishes and measures nothing. It runs after `main eval` and
+publishes the page that run already produced, downloaded from its own
+artifact; re-rendering here would spend $0.18 to report on a *different* pair
+of runs from the one the gate decided on, so the published page would disagree
+with the build that passed or failed. It publishes to the gh-pages branch
+rather than through the Pages deployment action because a branch is readable -
+what is published is a commit somebody can diff and revert, the same reason
+`data/baseline.json` and `policy.json` are committed files. The page embeds
+the email text of every changed case, which is this repository's own authored
+prose and already public in `data/golden/`; no raw corpus row is committed
+anywhere here, and if that ever changes, that workflow is what has to change.
 
 Tier-2 slice analysis remains impossible on this dataset: nine of eleven
 tier-2 slices sit under twenty paired cases, because only 41 of 96 dev cases

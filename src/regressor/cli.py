@@ -85,6 +85,7 @@ from regressor.calibration import (
     JudgedSummary,
     annotator_section,
     append_human_label,
+    calibration_panel,
     collect_judged_summaries,
     compare_noise_floor,
     default_report_path,
@@ -96,6 +97,7 @@ from regressor.calibration import (
     mde_section,
     measure_noise_floor,
     noise_floor_section,
+    panel_payload,
     pending_for_labelling,
     write_section,
 )
@@ -150,7 +152,13 @@ from regressor.policy import (
 )
 from regressor.pricing import PricingError
 from regressor.prompts import PromptError, load_prompt_by_id
-from regressor.render import html_diff, markdown_diff
+from regressor.render import markdown_diff
+from regressor.report import (
+    TREND_RUNS,
+    render_report,
+    trend_payload,
+    trend_series,
+)
 from regressor.runner import (
     DEFAULT_CONCURRENCY,
     STATUS_COMPLETE,
@@ -1949,6 +1957,20 @@ def _print_flipped(diffs: Sequence[OutputDiff], *, shown: int, total: int) -> No
         )
 
 
+def _tier1_baseline_rate(comparison: Comparison) -> float | None:
+    """The baseline's tier-1 pass rate, which the trend band is centred on.
+
+    Centred on the baseline rather than on the latest run: the question a
+    reader brings to a trend line is whether a run differs from what is
+    pinned, and a band that followed the newest point would answer a different
+    question every time it was drawn.
+    """
+    for item in comparison.category:
+        if item.grader_name == GRADER_CATEGORY:
+            return item.result.baseline_pass_rate
+    return None
+
+
 def _compare(args: argparse.Namespace) -> int:
     report = load_report(_report_path(args))
     policy = load_policy(_policy_path(args), report)
@@ -1978,14 +2000,32 @@ def _compare(args: argparse.Namespace) -> int:
                 min_n=args.min_slice_n,
             )
         all_diffs = () if args.no_flips else flipped_outputs(store, comparison, examples=examples)
+        # The trend is the one part of the document that is not a function of
+        # these two runs, so it is read here, while the store is open. The band
+        # drawn around it is the policy's own measured floor rather than a
+        # number computed for the chart: a chart that disagreed with the gate
+        # about where the floor is would be worse than no chart.
+        trend = trend_payload(
+            trend_series(
+                store,
+                limit=args.trend_runs,
+                dataset_hash=comparison.candidate.dataset_hash,
+                baseline_run_id=baseline_id,
+                candidate_run_id=args.candidate,
+            ),
+            centre=_tier1_baseline_rate(comparison),
+            half_width=policy.tier1.noise_floor,
+            limit=args.trend_runs,
+        )
 
     diffs = all_diffs[: args.flips]
     decision = decide(comparison, analysis, policy=policy)
 
-    # One document, four renderings. The terminal view, the JSON, the pull
-    # request comment and the uploaded HTML all read from this, so none of them
-    # can disagree with another about what happened - which they would within a
-    # release of each other if any of them recomputed a figure.
+    # One document, five renderings. The terminal view, the JSON, the pull
+    # request comment, the published HTML page and the Slack alert all read
+    # from this, so none of them can disagree with another about what happened
+    # - which they would within a release of each other if any of them
+    # recomputed a figure.
     document: dict[str, Any] = {
         "verdict": decision.verdict,
         "reasons": [
@@ -2001,6 +2041,11 @@ def _compare(args: argparse.Namespace) -> int:
         "policy": policy_payload(policy),
         "comparison": comparison_payload(comparison, diffs),
         "slices": None if analysis is None else slice_payload(analysis),
+        # The instruments, carried in the document so the page that leads with
+        # them is rendering the same record the thresholds were derived from
+        # rather than re-reading the calibration file itself.
+        "calibration": panel_payload(calibration_panel(report)),
+        "trend": trend,
     }
     # `--json-out` writes the document to a file rather than to stdout, and the
     # reason is not convenience. `--json` prints through rich, which wraps to
@@ -2009,7 +2054,7 @@ def _compare(args: argparse.Namespace) -> int:
     # downstream of this document (`regressor alert`, a workflow step) reads
     # the file.
     for target, render in (
-        (args.html, html_diff),
+        (args.html, render_report),
         (args.markdown, markdown_diff),
         (args.json_out, lambda payload: json.dumps(payload, indent=2, sort_keys=True) + "\n"),
     ):
@@ -2751,6 +2796,12 @@ def _add_compare_command(
         type=Path,
         default=None,
         help="also write the whole diff as one JSON file, for `regressor alert` to read",
+    )
+    parser.add_argument(
+        "--trend-runs",
+        type=int,
+        default=TREND_RUNS,
+        help=f"how many past runs the HTML report's trend chart plots (default: {TREND_RUNS})",
     )
     _add_policy_flag(parser)
     _add_db_flag(parser)

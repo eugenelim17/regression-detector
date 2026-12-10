@@ -1,0 +1,146 @@
+# Publish the latest report to GitHub Pages.
+#
+# This workflow deliberately measures nothing. It runs after `main eval` has
+# finished and publishes the page that run already produced, downloaded from
+# its own artifact. The alternative - re-running the evaluation here to render
+# a page - would spend about $0.18 to produce a report of a *different* pair of
+# runs from the one the gate decided on, so the published page would disagree
+# with the build that fails or passes. A report is a rendering of a
+# measurement, never a second measurement.
+#
+# It uses the gh-pages *branch* rather than the Pages Actions deployment,
+# because the branch is readable: what is published is a commit somebody can
+# look at, diff and revert, which is the same reason `data/baseline.json` and
+# `policy.json` are committed files rather than derived state.
+#
+# ON WHAT IS PUBLISHED: the page embeds the email text of any case that
+# changed verdict, along with both model outputs and the judge's reasoning.
+# Every one of those emails is this repository's own authored prose and is
+# already public in `data/golden/dataset.jsonl` - no raw row from the public
+# corpus is committed anywhere here, per the provenance rule in CLAUDE.md - so
+# publishing adds no exposure. If that ever stops being true, this workflow is
+# the thing that has to change.
+name: publish report
+
+on:
+  workflow_run:
+    workflows: ["main eval"]
+    types: [completed]
+  # So a report can be republished without waiting for a push to main - after
+  # enabling Pages for the first time, for instance.
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "The `main eval` run whose report should be published. Defaults to the latest."
+        required: false
+        type: string
+
+concurrency:
+  # Not cancel-in-progress: two pushes in quick succession should publish in
+  # order rather than have the first one's page abandoned half-written. The
+  # queue is short because the job itself does no measuring.
+  group: gh-pages
+  cancel-in-progress: false
+
+permissions:
+  # To push the gh-pages branch, and to read the artifact of another workflow's
+  # run. Nothing else: this job has no provider key and makes no API calls.
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: publish the latest report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # A cancelled run has no report to publish. A *failed* one usually does,
+    # and that is the report most worth reading - a BLOCK fails the job, and a
+    # gate whose evidence disappeared exactly when it tripped would be
+    # unarguable-with.
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion != 'cancelled'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Pick the run to publish
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ github.event.inputs.run_id }}
+          EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          run_id="${INPUT_RUN_ID:-$EVENT_RUN_ID}"
+          if [ -z "$run_id" ]; then
+            run_id="$(gh run list --workflow main-eval.yml --limit 1 \
+              --json databaseId --jq '.[0].databaseId')"
+          fi
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "::error title=No run to publish::No main-eval run was found to take a report from."
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "Publishing the report from main-eval run $run_id."
+
+      - name: Download that run's report
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          # main-eval names its artifact eval-<sha>, so the pattern matches
+          # whichever commit produced it.
+          pattern: eval-*
+          merge-multiple: true
+          path: downloaded
+          run-id: ${{ steps.pick.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Stage the page
+        run: |
+          if [ ! -f downloaded/.ci/report.html ]; then
+            echo "::error title=No report in that artifact::main-eval run ${{ steps.pick.outputs.run_id }} uploaded no report.html. Nothing was published."
+            ls -R downloaded || true
+            exit 1
+          fi
+          mkdir -p site
+          # index.html so the Pages URL serves it with no path, and the
+          # document beside it so a reader can check any figure on the page
+          # against the record it was rendered from.
+          cp downloaded/.ci/report.html site/index.html
+          if [ -f downloaded/.ci/report.json ]; then
+            cp downloaded/.ci/report.json site/report.json
+          fi
+          # Pages runs Jekyll by default, which would drop any file whose name
+          # begins with an underscore. Nothing here is named that way today,
+          # and this is one line of insurance against that changing silently.
+          touch site/.nojekyll
+          wc -c site/index.html
+
+      - name: Publish to the gh-pages branch
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          SOURCE_RUN: ${{ steps.pick.outputs.run_id }}
+        run: |
+          # An orphan branch with a single commit: the published site is the
+          # latest report and nothing else, so there is no history worth
+          # keeping and a growing branch of superseded pages would be the only
+          # thing that ever made this repository large. Past reports are in
+          # the artifacts of the runs that produced them, which is where the
+          # run log and the JSON document are too.
+          #
+          # Plain git rather than a third-party publishing action, for the same
+          # reason every other action here is pinned to a SHA: this step has
+          # write access to the repository, and what it does should be
+          # readable in full on this page.
+          # A local gh-pages ref would make --orphan refuse. A fresh checkout
+          # fetches only the triggering ref so there is normally none, which
+          # is exactly the kind of "normally" worth one line of insurance.
+          git branch -D gh-pages 2>/dev/null || true
+          git switch --orphan gh-pages
+          cp -r site/. .
+          rm -rf site downloaded
+          git add -A
+          git commit --quiet -m "Publish the report from main-eval run $SOURCE_RUN"
+          git push --force origin gh-pages
+          echo "::notice::Published. Enable Pages once at Settings - Pages - source gh-pages."

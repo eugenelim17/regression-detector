@@ -913,25 +913,30 @@ def flipped_outputs(
     return tuple(diffs[:limit]) if limit is not None else tuple(diffs)
 
 
+def _identity_payload(record: RunRecord) -> dict[str, Any]:
+    return {
+        "run_id": record.run_id,
+        "prompt_id": record.prompt_id,
+        "prompt_hash": record.prompt_hash,
+        "model_snapshot": record.model_snapshot,
+        "judge_snapshot": record.judge_snapshot,
+        "rubric_hash": record.rubric_hash,
+        "dataset_hash": record.dataset_hash,
+        "git_sha": record.git_sha,
+        "started_at": record.started_at,
+    }
+
+
 def comparison_payload(comparison: Comparison, diffs: Sequence[OutputDiff] = ()) -> dict[str, Any]:
     """Report-shaped view of one comparison, tiers kept separate."""
     return {
-        "baseline": {
-            "run_id": comparison.baseline.run_id,
-            "prompt_id": comparison.baseline.prompt_id,
-            "prompt_hash": comparison.baseline.prompt_hash,
-            "model_snapshot": comparison.baseline.model_snapshot,
-            "judge_snapshot": comparison.baseline.judge_snapshot,
-            "git_sha": comparison.baseline.git_sha,
-        },
-        "candidate": {
-            "run_id": comparison.candidate.run_id,
-            "prompt_id": comparison.candidate.prompt_id,
-            "prompt_hash": comparison.candidate.prompt_hash,
-            "model_snapshot": comparison.candidate.model_snapshot,
-            "judge_snapshot": comparison.candidate.judge_snapshot,
-            "git_sha": comparison.candidate.git_sha,
-        },
+        # Identity, both sides, every field a delta could be attributed to.
+        # `dataset_hash` and `rubric_hash` are here because a report that
+        # named the prompt and the two model snapshots but not the case set or
+        # the rubric would let two of the four things that invalidate a
+        # comparison change invisibly.
+        "baseline": _identity_payload(comparison.baseline),
+        "candidate": _identity_payload(comparison.candidate),
         "alpha": comparison.alpha,
         "power": comparison.power,
         "caveats": [
