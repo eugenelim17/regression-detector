@@ -629,6 +629,108 @@ interval-coverage test passed with the pairing deliberately broken, because its
 baseline was a constant and resampling a constant independently changes
 nothing. Both are fixed and both mutations now fail.
 
+Session 7 complete: the gate runs in CI. Three workflows, and four pieces of
+the CLI they could not be built without.
+
+**An outage is not a regression, and the exit code says which.** This is the
+load-bearing decision of the session, because of how a failed call scores: a
+call that never completes leaves the case with no response, and a case with no
+response fails every deterministic grader - `parse_valid` to zero,
+`category_match` to zero. So a provider outage does not look like a dip, it
+looks like a total quality collapse, the most alarming shape a non-finding can
+take. `regressor run` exits `EXIT_INFRASTRUCTURE` (3) when the measurement did
+not happen, separately from `EXIT_REGRESSION` (1) when it happened and the
+answer was bad, and `.github/exit-triage.sh` keeps them apart at the CI
+boundary. A budget abort takes 3 for the same reason: an aborted run graded a
+subset, so its aggregates describe a different evaluation rather than a worse
+one. Fail open means open on the *quality question* - an outage never produces
+a regression verdict - and never means the job goes green, because a build that
+cannot measure is not a build that passed.
+
+Telling the two apart needed a test the runner lacked. `error_type` is set when
+the call raised and absent when a response arrived and failed to conform, so
+`is_provider_failure` keys off that - as a denylist of the one raised error
+that is really about the response, pydantic's `ValidationError`, rather than an
+allowlist of provider errors. The SDK gains exception classes over time and an
+allowlist that fell behind would quietly reclassify an outage as a quality
+failure, which is the single mistake this distinction exists to prevent. A 401
+is counted as the provider for the same reason it is not worth retrying and is
+still not a quality signal: a rejected key fails every case at once.
+
+**CI cannot use the pinned run id**, because `data/baseline.json` is committed
+and the run log is gitignored. What survives a fresh checkout is the
+configuration, so `run --from-baseline` re-runs it and refuses when the prompt
+no longer hashes to what was promoted - without which editing a prompt and
+forgetting to re-promote would have CI reporting a regression measured against
+a different prompt, which is worse than no measurement. The workflows recover
+that prompt from the commit the pointer names rather than from the pull
+request's tree, since a pull request editing the prompt in place would
+otherwise be compared against itself. `--emit-run-id` writes the id to a file
+instead of leaving it to be scraped off stdout, where a reworded line would
+break a workflow silently.
+
+**The two jobs resolve the candidate differently, and the difference is the
+design.** `pr-smoke` takes it from the pull request diff. Hardcoding the pinned
+id - which the first version did - meant a new `v2_*.yaml` would be run on both
+sides and reported as "nothing changed": silently useless, for exactly the
+workflow versioned prompt files exist to support. No prompt touched falls back
+to the pinned id on purpose, so a grader change is measured over identical
+cached responses and isolated from model noise; two changed prompts is refused
+rather than guessed at, because a delta can be attributed to one change at a
+time. `main-eval` keeps the pinned id because `main` is production, production
+is whatever is pinned, and a prompt that has landed without being promoted runs
+nowhere - which makes that job a drift monitor rather than a prompt check, and
+is why its candidate runs `--no-cache`. Served from the baseline's cache it
+could only ever detect a change in the graders, never the provider moving
+underneath. Two independent draws of one configuration is what the
+`sigma * sqrt(2)` threshold was derived for; measured on the first such run,
+one case of 96 flipped and the verdict was PASS, inside the floor.
+
+**"Full dataset" in `main-eval` is the 96-case dev split**, not all 120. The
+holdout's only job is to tell a real improvement from a score that rose on
+re-read cases, which it can answer only while it stays unread, so a gate
+spending it on every push to main would burn that budget continuously. It is
+reachable through a `workflow_dispatch` input, which is the only way it should
+be. Measured: adding it would move the tier-1 MDE from 13.21 to 11.84 points
+and leave the six-flip floor unchanged - 1.4 points of sensitivity for a
+resource that answers a question nothing else can.
+
+`calibrate noise-floor --check-drift` re-measures the floor every threshold is
+derived from and compares it against the committed record **without writing
+over it**: a scheduled job that silently refreshed it would move every
+threshold with no diff for anyone to read, the same ratchet automatic promotion
+would be. Both signals are measured comparisons rather than invented
+tolerances - the fresh mean against the committed 5th-95th percentile band,
+which is that record's own statement about where a repeat should land, and the
+fresh span against the committed span with no margin, because a span is a
+minimum and more repeats reach further into the tail. Drift warns and never
+fails: it means the thresholds are stale, not that quality dropped, and a
+nightly job that went red for it would train everyone to ignore the nightly
+job.
+
+`render.py` formats and computes nothing - markdown for the pull request
+comment, self-contained HTML for the artifact, with no external stylesheet or
+font because an artifact is opened from a filesystem long after the build. All
+four renderings read the one document `compare --json` emits, so none can
+disagree with another about what happened. That guarantee is narrower than it
+sounds, and was tested the hard way: the markdown table signed its p-values
+while the HTML and terminal tables did not, so a real pull request comment read
+`p = +1.0000`. A shared document stops renderings disagreeing about the data,
+not about how they format it.
+
+`nightly.yml` is `workflow_dispatch` only, with its `schedule` commented out,
+because it is the most expensive of the three and a schedule nobody switched on
+deliberately is a standing charge nobody agreed to. It has never run.
+
+Measured in production: `pr-smoke` finishes in 51 seconds for $0.025,
+`main-eval` in a few minutes for $0.18. The gate has caught one real
+regression - a prompt edit aimed at the measured `general`-over-`account` bias
+dropped tier 1 from 87.5% to 83.3%, four cases, three of them flipping *to*
+`general`. WARN rather than BLOCK, because the effect is outside the
+2.08-point noise floor but four one-directional flips is below the six needed
+to reach significance at any n. A second revision as its own file moved nothing
+at all. Both are recorded in the README.
+
 **Not implemented yet**: Slack alerting. The gate decides and explains itself
 on the terminal, as JSON, as a markdown pull request comment and as an
 uploaded HTML report, but nothing posts a verdict to Slack.
