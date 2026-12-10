@@ -553,3 +553,37 @@ greps the package to keep it that way. Nothing raised from the alerter carries
 the URL either: `httpx` puts the request URL in the string form of most of its
 exceptions, so every failure is re-raised with a message the module composed
 itself and with the exception chain dropped.
+
+### It has fired
+
+Proven end to end, not just in mocked tests. A deliberately broken prompt —
+written into a scratch directory rather than `prompts/`, because it is not a
+revision anybody would ship — inverted the category rules so that almost
+everything routes to `general`, the failure mode v1_baseline already leaned
+toward. Tier 1 only, 96 dev cases, **$0.0076**:
+
+```
+🛑 BLOCK · regression detector
+tier 1  category_match  n=96  87.5% → 61.5%  -26.04pp (-25 cases)
+        b=26 broken / c=1 fixed  p=0.0000  outside the 2.08pp floor
+
+Per slice
+category:technical:tier1   -42.86pp  q=0.0020  n=28
+category:account:tier1     -33.33pp  q=0.0375  n=21
+difficulty:easy:tier1      -30.19pp  q=0.0002  n=53
+slice:short:tier1          -28.79pp  q=0.0000  n=66
+```
+
+Slack returned `ok`. Running the same command again posted nothing and
+recorded `suppressed_duplicate`: seven fingerprints, all of them already said
+inside the 24-hour window.
+
+That exercise also caught a units bug that no test covered. The per-slice
+effect carried `delta_pass_rate` — a proportion — under the label `percentage
+points of pass rate`, so a slice that fell 33 points reported `-0.3333
+percentage points`: wrong by a factor of a hundred, in the direction that
+makes a severe regression look negligible. The label was what was wrong, since
+every stored document and every threshold comparison already used the
+proportion, and `tests/test_slices.py` now pins the label to the unit the
+policy derives its tier-1 thresholds in.
+

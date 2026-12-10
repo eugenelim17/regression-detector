@@ -11,9 +11,12 @@ from pathlib import Path
 
 import pytest
 
+from regressor.compare import GRADER_CATEGORY
 from regressor.contracts import Category
 from regressor.dataset import GoldenExample
+from regressor.policy import derive_thresholds
 from regressor.slices import (
+    UNIT_PASS_RATE_PROPORTION,
     SliceAnalysis,
     analyse_slices,
     collapse_identical,
@@ -404,3 +407,18 @@ def test_a_single_judged_pair_is_undefined_rather_than_significant(store: Store)
     assert tier2.effect == pytest.approx(1.0)
     # And it did not dilute anyone else's correction.
     assert analysis.tier2_correction.m == 0
+
+
+def test_the_tier1_effect_unit_names_what_the_value_actually_is() -> None:
+    """A units bug that had no test, and read as a hundredfold understatement.
+
+    The label said "percentage points of pass rate" while the field carried
+    `delta_pass_rate`, a proportion - so a slice that fell 33 points reported
+    "-0.3333 percentage points". Everything downstream reads this string to
+    decide how to render the number, and the policy compares effects in this
+    tier against a noise floor measured in the same proportion, so the label
+    and the threshold's unit have to be the same string.
+    """
+    derived = derive_thresholds({}, GRADER_CATEGORY, unit=UNIT_PASS_RATE_PROPORTION)
+    assert derived.unit == UNIT_PASS_RATE_PROPORTION
+    assert "percentage points" not in UNIT_PASS_RATE_PROPORTION

@@ -805,6 +805,25 @@ have posted to a real channel on every `pytest` run. `tests/conftest.py` now
 removes the variable and stubs the loader for every test that is not marked
 `live`.
 
+Proven end to end rather than only against mocks. A deliberately broken
+prompt - written into a scratch directory, not `prompts/`, since it is not a
+revision anybody would ship - inverted the category rules toward `general` and
+dropped tier 1 from 87.5% to 61.5%, 25 cases, p = 0.0000, for $0.0076. The
+alerter fired, Slack returned ok, and the same command run again posted
+nothing and recorded `suppressed_duplicate` against all seven fingerprints.
+
+That exercise also found a units bug with no test behind it, in the same
+family as the `p = +1.0000` markdown defect from session 7. A slice's
+`effect_unit` read `percentage points of pass rate` while the field carried
+`delta_pass_rate`, a proportion, so a slice that fell 33 points reported
+`-0.3333 percentage points` - wrong by a factor of a hundred, in the direction
+that makes a severe regression look negligible. The label was the error, not
+the value: every stored document and every threshold comparison already works
+in the proportion, and `policy.py` derives its tier-1 thresholds in that same
+unit, which is what lets a renderer convert for display knowing what it holds.
+The constant is now `UNIT_PASS_RATE_PROPORTION`, the terminal column says
+`proportion`, and a test pins the label to the policy's unit.
+
 Tier-2 slice analysis remains impossible on this dataset: nine of eleven
 tier-2 slices sit under twenty paired cases, because only 41 of 96 dev cases
 carry a reference summary, so a summary-quality regression inside a slice

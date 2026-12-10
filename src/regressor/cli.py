@@ -2042,7 +2042,8 @@ def _compare(args: argparse.Namespace) -> int:
 
     if analysis is not None:
         console.rule("[bold]3. per-slice[/bold]")
-        _print_slice_tier(analysis, 1, "pp")
+        # "proportion", not "pp": the column carries `delta_pass_rate`.
+        _print_slice_tier(analysis, 1, "proportion")
         console.print()
         _print_slice_tier(analysis, 2, "points")
         _print_slice_warnings(analysis)

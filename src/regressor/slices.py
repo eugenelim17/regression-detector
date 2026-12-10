@@ -78,7 +78,16 @@ FAMILY_DIFFICULTY = "difficulty"
 
 # The suppression below is for ruff's hardcoded-password rule, which matches
 # the word "pass" in this unit label. It is a unit, not a credential.
-UNIT_PASS_RATE_POINTS = "percentage points of pass rate"  # noqa: S105
+#
+# The label says *proportion*, and it used to say "percentage points of pass
+# rate" while carrying `delta_pass_rate`, which is a proportion. A slice that
+# fell 33 points therefore reported "-0.3333 percentage points" - a third of a
+# point, off by a factor of a hundred in the direction that makes a severe
+# regression look negligible. The value is what every test and every stored
+# document already uses, so the label is what was wrong. It now matches the
+# unit `policy.py` derives its tier-1 thresholds in, which is also what lets a
+# renderer convert it for display knowing what it has.
+UNIT_PASS_RATE_PROPORTION = "pass-rate proportion"  # noqa: S105
 UNIT_RUBRIC_POINTS = "rubric points out of five"
 
 
@@ -310,7 +319,7 @@ def _tier1_for(
             p_value=None,
             q_value=None,
             effect=None,
-            effect_unit=UNIT_PASS_RATE_POINTS,
+            effect_unit=UNIT_PASS_RATE_PROPORTION,
             absent_reason="no case in this slice was scored in both runs",
             underpowered_by_size=True,
             underpowered_by_flips=None,
@@ -324,7 +333,7 @@ def _tier1_for(
         p_value=comparison.result.p_value,
         q_value=None,
         effect=comparison.result.delta_pass_rate,
-        effect_unit=UNIT_PASS_RATE_POINTS,
+        effect_unit=UNIT_PASS_RATE_PROPORTION,
         absent_reason=None,
         underpowered_by_size=pairing.n_pairs < min_n,
         underpowered_by_flips=comparison.result.underpowered,

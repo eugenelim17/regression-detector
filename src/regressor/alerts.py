@@ -59,6 +59,7 @@ from typing import Any
 import httpx
 
 from regressor.policy import VERDICT_BLOCK, VERDICT_PASS, VERDICT_WARN
+from regressor.slices import UNIT_PASS_RATE_PROPORTION
 
 # Read from the environment, never from an argument. See the module docstring.
 ENV_WEBHOOK = "SLACK_WEBHOOK_URL"
@@ -663,8 +664,22 @@ def _nothing_to_say(verdict: str, findings: Sequence[Finding]) -> str:
     return f"{verdict}, but no finding is distinguishable from the instrument: {held}"
 
 
+def _codes(fingerprints: Sequence[str], shown: int = 3) -> str:
+    """Name a few fingerprints rather than all of them.
+
+    A broad regression trips every slice at once - the deliberately broken
+    prompt this was first fired on produced seven - and a sentence that lists
+    all of them is one nobody finishes reading. The full set is in the log and
+    in the per-slice block.
+    """
+    ordered = sorted(fingerprints)
+    if len(ordered) <= shown:
+        return ", ".join(ordered)
+    return f"{', '.join(ordered[:shown])} and {len(ordered) - shown} more"
+
+
 def _not_sustained(previous: AlertRecord | None, fingerprints: Sequence[str]) -> str:
-    codes = ", ".join(sorted(fingerprints))
+    codes = _codes(fingerprints)
     if previous is None:
         return (
             f"WARN on {codes}, and no earlier run is recorded, so this is one draw of the "
@@ -683,7 +698,7 @@ def _not_sustained(previous: AlertRecord | None, fingerprints: Sequence[str]) ->
 
 
 def _firing_reason(verdict: str, new: Sequence[str], window_hours: float) -> str:
-    codes = ", ".join(sorted(new))
+    codes = _codes(new)
     if verdict == VERDICT_BLOCK:
         return f"BLOCK on {codes}; the gate failed the build and nobody has been told yet"
     return (
@@ -796,6 +811,17 @@ def _slice_lines(findings: Sequence[Finding]) -> list[str]:
     return lines
 
 
+def _judged(score: object) -> str:
+    """A judged score, or a dash when the case has no reference summary.
+
+    Printing `None` would read as a zero or a failure. Only 41 of the 96 dev
+    cases carry a reference, and a case without one was never judged - which
+    is a property of the dataset, not of the model.
+    """
+    number = _number(score)
+    return "unjudged" if number is None else f"{number:.1f}/5"
+
+
 def _case_block(case: Mapping[str, Any]) -> dict[str, Any]:
     before = case.get("before") or {}
     after = case.get("after") or {}
@@ -812,9 +838,9 @@ def _case_block(case: Mapping[str, Any]) -> dict[str, Any]:
             f"*`{case.get('example_id')}`* · {case.get('change')}{holdout}",
             f"expected `{expected}`" + (f" (also accepted: {acceptable})" if acceptable else ""),
             f"> {_mrkdwn(case.get('input_excerpt'), INPUT_EXCERPT_CHARS)}",
-            f"*before* `{before.get('category')}` · {before.get('judged_score')} — "
+            f"*before* `{before.get('category')}` · {_judged(before.get('judged_score'))} — "
             f"{_mrkdwn(before.get('summary'), SUMMARY_EXCERPT_CHARS)}",
-            f"*after* `{after.get('category')}` · {after.get('judged_score')} — "
+            f"*after* `{after.get('category')}` · {_judged(after.get('judged_score'))} — "
             f"{_mrkdwn(after.get('summary'), SUMMARY_EXCERPT_CHARS)}",
             f"_judge:_ {_mrkdwn(after.get('judge_reason'), JUDGE_REASON_CHARS)}",
         ]
@@ -833,11 +859,6 @@ def _identity(side: Mapping[str, Any]) -> str:
     )
 
 
-# The suppression below is for ruff's hardcoded-password rule, which matches
-# the word "pass" in this unit label. It is a unit, not a credential.
-UNIT_PASS_RATE = "pass-rate proportion"  # noqa: S105
-
-
 def _effect(finding: Finding) -> str:
     """One effect in the unit a person reads it in.
 
@@ -846,7 +867,7 @@ def _effect(finding: Finding) -> str:
     conversion lives here rather than in the stored number, so the arithmetic
     and the presentation cannot disagree.
     """
-    if finding.effect_unit == UNIT_PASS_RATE:
+    if finding.effect_unit == UNIT_PASS_RATE_PROPORTION:
         return f"{finding.effect * 100:+.2f}pp"
     return f"{finding.effect:+.3f} {finding.effect_unit}"
 

@@ -919,6 +919,52 @@ def test_effects_are_rendered_in_the_unit_a_person_reads() -> None:
     assert "-9.09pp" in block_text(message)
 
 
+def test_an_unjudged_case_does_not_print_its_score_as_none() -> None:
+    """Only 41 of 96 dev cases carry a reference summary.
+
+    A case without one was never judged, which is a property of the dataset
+    rather than of the model, and `None` reads as a zero.
+    """
+    unjudged = document()
+    for case in unjudged["comparison"]["flipped"]:
+        case["before"]["judged_score"] = None
+        case["after"]["judged_score"] = None
+    text = block_text(slack_message(unjudged, sustained()))
+    assert "· None" not in text
+    assert "unjudged" in text
+
+
+def test_a_broad_regression_does_not_list_every_fingerprint_in_one_sentence() -> None:
+    """Seven slices tripping at once is what a real broken prompt produced."""
+    broad = document(verdict="BLOCK")
+    broad["slices"]["slices"] = [
+        {
+            "name": f"category:{name}",
+            "identical_to": [],
+            "cases": 30,
+            "tiers": [
+                {
+                    "tier": 1,
+                    "grader": "category_match",
+                    "n": 30,
+                    "effect": -0.3,
+                    "effect_unit": "pass-rate proportion",
+                    "p_value": 0.001,
+                    "q_value": 0.002,
+                    "underpowered_by_size": False,
+                    "underpowered_by_flips": False,
+                    "absent_reason": None,
+                }
+            ],
+        }
+        for name in ("billing", "technical", "account", "general")
+    ]
+    decision = decide_alert(broad, now=NOW)
+    assert decision.action == ACTION_FIRED
+    assert "and 2 more" in decision.reason
+    assert len(decision.fingerprints) == 5
+
+
 def test_a_case_with_no_second_routing_does_not_repeat_its_own_label() -> None:
     """`acceptable_categories` always contains the expected label.
 
