@@ -1,14 +1,14 @@
 {
   "dataset_hash": "e441408ec19c0c82b06c9ae8b2d33f00e274f8b43f36fc53e204a083e62dd3e5",
-  "git_sha": "c5d4529e3bcdb67432dae22750417d1066119132-dirty",
+  "git_sha": "913a285e40665060d51a7340831d87cb2ef13094",
   "judge_snapshot": "gpt-4o-2024-08-06",
   "model_snapshot": "gpt-4o-mini-2024-07-18",
-  "note": "first production baseline: 87.5% tier 1, 4.51/5 tier 2 over 41 judged",
-  "promoted_at": "2026-12-09T23:57:59+00:00",
+  "note": "re-promoted from a clean tree: the previous pointer's sha was recorded -dirty and so did not name the code that produced it. 86.5% tier 1, 4.51/5 tier 2 over 41 judged",
+  "promoted_at": "2026-12-10T21:20:01+00:00",
   "promoted_by": "Eugene Lim",
   "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
   "prompt_id": "v1_baseline",
   "rubric_hash": "9f1414d2916609cd97f1ce3d540d536b1815bb57d69604e1065e64f078b77cd8",
-  "run_id": "run_20261111T024128Z_a443e4",
+  "run_id": "run_20261210T211917Z_e41ce4",
   "schema_version": 1
 }

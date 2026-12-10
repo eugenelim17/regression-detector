@@ -131,7 +131,7 @@ Held constant: the prompt, byte for byte. `content_hash` deliberately excludes
 comparison contains exactly one variable.
 
 ```
-baseline   run_20261111T024128Z_a443e4   gpt-4o-mini-2024-07-18   (pinned production)
+baseline   run_20261111T024128Z_a443e4   gpt-4o-mini-2024-07-18   (production when this ran)
 candidate  run_20261210T173144Z_da0409   gpt-4.1-mini-2025-04-14
 prompt     v1_baseline, 336a2d6508d6, identical on both sides
 dataset    e441408ec19c, 96 dev cases, 41 judged
@@ -179,9 +179,9 @@ pattern, and it is offered here as what two cases show.
 The seven fixes run the other way, and six of them were cases the legacy model
 had sent to `general` (`gold_0011`, `gold_0013`, `gold_0028`, `gold_0068`,
 `gold_0077`, `gold_0085`). The known failure mode of the pinned configuration
-was over-predicting `general` — nine of its twelve tier-1 misses did — and the
-migration improves that while introducing a smaller version of the same thing in
-the opposite direction.
+was over-predicting `general` — nine of that run's twelve tier-1 misses did —
+and the migration improves that while introducing a smaller version of the same
+thing in the opposite direction.
 
 Tier 2 improved overall, with two cases falling a point each: `gold_0080`, where
 the judge wrote that the new summary "incorrectly states that the former staff
@@ -559,11 +559,21 @@ uv run regressor alert --document report.json --dry-run   # the Slack message
 
 Reproduce either case study:
 
+The run ids quoted in the case studies are from this machine's run log, which
+is per-machine and gitignored, so reproducing means running both sides:
+
 ```bash
+uv run regressor run --prompt v1_baseline                 # the baseline side
+uv run regressor promote <run_id>                         # or compare against it directly
 uv run regressor run --prompt v1_baseline_gpt41mini       # case study 1
 uv run regressor run --prompt v5_password_is_technical    # case study 2
-uv run regressor compare <run_id> --baseline-run run_20261111T024128Z_a443e4
+uv run regressor compare <candidate_id> --baseline-run <baseline_id>
 ```
+
+Expect the figures to differ by up to the measured noise floor — 2.08 points of
+tier-1 pass rate — because the model is not bit-stable at temperature 0. Case
+study 2's two-case effect is itself the size of that floor, which is the point
+it makes.
 
 Re-measure the instruments. These cost money and, for the judge, a person's
 time:

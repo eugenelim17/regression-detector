@@ -884,6 +884,18 @@ the email text of every changed case, which is this repository's own authored
 prose and already public in `data/golden/`; no raw corpus row is committed
 anywhere here, and if that ever changes, that workflow is what has to change.
 
+The baseline pointer was re-promoted from a clean tree after the session, to
+run_20261210T211917Z_e41ce4 at sha 913a285e - the previous pointer carried a
+`-dirty` suffix, which by this project's own rule means its sha did not name
+the code that produced it. The promotion printed what it accepts, which is the
+reason that output exists: 87.5% -> 86.5%, one case, `gold_0031`, the same case
+session 5 identified as the one that flips category between identical runs at
+temperature 0. One discordant pair out of ninety-six, p = 1.0000, tier 2
+unchanged at 4.51 with a 95% CI of [-0.098, +0.098]. The run that was measured
+is the run that was pinned: re-running until the number came back at 87.5%
+would have been choosing a baseline by its score, which is the ratchet
+`promote` exists to prevent.
+
 Session 10 complete: the case studies and the README. Three experiments were
 run to produce them, and all three are reproducible from committed prompt files
 and recorded runs.
