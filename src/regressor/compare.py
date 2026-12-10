@@ -769,6 +769,11 @@ class OutputDiff:
     change: str
     expected_category: str | None
     acceptable_categories: tuple[str, ...]
+    # The first words of the email, so a reader can tell what kind of case this
+    # is without opening the dataset. Bounded rather than whole: the document
+    # this ends up in is uploaded as a build artifact and posted to Slack, and
+    # an unbounded copy would put the authored dataset in both on every run.
+    input_excerpt: str | None
     before_category: str | None
     after_category: str | None
     before_summary: str | None
@@ -814,6 +819,20 @@ def _parse_output(raw: str | None) -> tuple[str | None, str | None]:
 
 def _by_example(rows: Iterable[ResultRow]) -> dict[str, ResultRow]:
     return {row.example_id: row for row in rows}
+
+
+# Enough of the email to recognise the case, and no more. See `input_excerpt`.
+INPUT_EXCERPT_CHARS = 400
+
+
+def _excerpt(example: GoldenExample | None) -> str | None:
+    if example is None:
+        return None
+    subject = f"{example.email_subject}: " if example.email_subject else ""
+    collapsed = " ".join(f"{subject}{example.email_body}".split())
+    if len(collapsed) <= INPUT_EXCERPT_CHARS:
+        return collapsed
+    return collapsed[: INPUT_EXCERPT_CHARS - 1].rstrip() + "…"
 
 
 def flipped_outputs(
@@ -877,6 +896,7 @@ def flipped_outputs(
                 change=change,
                 expected_category=example.expected_category if example else None,
                 acceptable_categories=tuple(example.acceptable_categories) if example else (),
+                input_excerpt=_excerpt(example),
                 before_category=before_category,
                 after_category=after_category,
                 before_summary=before_summary,
@@ -976,6 +996,7 @@ def comparison_payload(comparison: Comparison, diffs: Sequence[OutputDiff] = ())
                 "change": diff.change,
                 "expected_category": diff.expected_category,
                 "acceptable_categories": list(diff.acceptable_categories),
+                "input_excerpt": diff.input_excerpt,
                 "before": {
                     "category": diff.before_category,
                     "summary": diff.before_summary,

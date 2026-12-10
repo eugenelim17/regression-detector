@@ -126,6 +126,10 @@ policy.json            # decision thresholds, committed so the gate changes
                        # gate), nightly (variance and floor drift, disabled)
 .github/exit-triage.sh # maps a regressor exit code to the right kind of
                        # build failure; carries the fail-open reasoning
+.regressor/alerts.jsonl # every alert evaluation and why it sent or did not.
+                       # Per-machine and gitignored with the run log; carried
+                       # between CI runs in the Actions cache, because the
+                       # sustained-WARN rule is a question about history
 ```
 
 Supporting files: `.env.example` documents required secrets (real values live
@@ -176,6 +180,13 @@ uv run regressor policy --write                # commit them as a reviewed artef
 uv run regressor compare <run_id>              # structured diff against the baseline
 uv run regressor compare <run_id> --json       # the same diff as one document
 uv run regressor compare <run_id> --no-gate    # report without failing the build
+uv run regressor compare <run_id> --json-out report.json  # that document, as a file
+
+# Alert, from the document `compare --json-out` wrote. Never from a flag: the
+# webhook is read from $SLACK_WEBHOOK_URL and nowhere else.
+uv run regressor alert --document report.json --dry-run   # print, post nothing
+uv run regressor alert --document report.json             # post, if confirmed
+uv run regressor alert --history               # every evaluation, and why it held
 ```
 
 Use `uv run <cmd>` rather than `pip`, a hand-rolled virtualenv, or a bare
@@ -731,20 +742,73 @@ dropped tier 1 from 87.5% to 83.3%, four cases, three of them flipping *to*
 to reach significance at any n. A second revision as its own file moved nothing
 at all. Both are recorded in the README.
 
-**Not implemented yet**: Slack alerting. The gate decides and explains itself
-on the terminal, as JSON, as a markdown pull request comment and as an
-uploaded HTML report, but nothing posts a verdict to Slack.
+Session 8 complete: Slack alerting. `alerts.py` is the fifth rendering of the
+one document `compare --json-out` writes, and it is the only output in this
+project that interrupts a person - which is why nearly all of it is about not
+sending.
 
-Two known problems to solve before this runs in CI for real. **The pinned
-baseline is not reachable from a fresh checkout**: `data/baseline.json` is
-committed and `.regressor/runs.db` is gitignored, so CI has the pointer and
-none of the runs. `resolve_baseline` diagnoses this and names the configuration
-to re-run, but the workflow needs an actual answer - re-run the pinned config
-each time, or persist the run log as a cache artefact. And **tier-2 slice
-analysis is not possible on this dataset**: nine of eleven tier-2 slices sit
-under twenty paired cases, because only 41 of 96 dev cases carry a reference
-summary, so a summary-quality regression inside a slice cannot be detected
-here at all.
+**It fires on BLOCK, or on a WARN that two consecutive runs both produced.**
+The measured floor is what forces that: tier 1 spans 2.1 points over ten
+repeats of an unchanged prompt, so a single WARN a little outside the floor is
+what an unlucky pair of runs looks like, and the cheapest available evidence
+that it is not is the same finding surviving an independent repeat. BLOCK is
+exempt, deliberately: the policy has already certified that drop as outside
+the floor *and* distinguishable from zero, and an alerter that demanded a
+second run would mean the gate and the alert disagreed about whether the build
+should have failed. Two consequences are worth knowing. A WARN that rests only
+on a caveat - a changed rubric, a widened dataset - never alerts however often
+it repeats, because it is a statement about how to read the comparison rather
+than evidence that quality fell, and there is no effect to confirm. And the
+sustained rule compares *runs*, not evaluations: two `alert` invocations on
+one document are one run, or else typing the command twice would manufacture
+the evidence the rule exists to require.
+
+**Deduplication keys on identity, not on value**: (scope, direction,
+magnitude bucket), where the bucket is a multiple of the measured noise floor
+and the bands double in width. Raw effect sizes cannot work, because the same
+regression re-measured moves by up to a floor on its own - a value-keyed
+fingerprint would look new every run and suppress nothing, which is how a
+channel gets muted. Doubling bands mean a regression has to actually grow
+before it may interrupt again. A slice under the size floor and a drop inside
+the noise floor are both recorded and shown in the message but can never fire
+on their own: the README already says this dataset cannot support a finding
+from an undersized slice, and waking somebody on the least reliable number in
+the report is how an alerter loses its audience.
+
+Every evaluation is appended to `.regressor/alerts.jsonl` with the reason it
+sent or did not, because "why didn't I get an alert?" is a question an alerter
+has to be able to answer about itself - and because that file *is* the state
+the sustained rule reads. `main-eval` carries it between runs in the Actions
+cache; a miss is survivable, since no recorded history makes a WARN read as a
+first sighting and hold, which is the quiet direction to fail. A malformed
+line is refused rather than skipped, for the reason the dataset loader refuses
+one: this file is read to decide whether to wake somebody.
+
+One number in here is a convention rather than a measurement, and it is
+labelled as one in the code: the 24-hour suppression window. Nothing in this
+project measures how long a regression stays interesting, so unlike every
+threshold in `policy.json` it cannot be defended by pointing at a
+calibration. That is why it is configurable and why its suppressions are
+written down.
+
+**The webhook is read from `$SLACK_WEBHOOK_URL` and from nowhere else.** There
+is no `--webhook` flag and a test greps the package to keep it that way: a
+credential in a flag lands in shell history, in a CI log's command echo and in
+the process table. Nothing raised from the module carries the URL either -
+`httpx` puts the request URL in the string form of most of its exceptions, so
+failures are re-raised with a message the module composed and with the chain
+dropped via `from None`, and a response body is redacted before it is quoted.
+Building that turned up a live hazard worth remembering: the delivery path
+loads the gitignored `.env`, exactly as `run` does for the provider key, and
+that file really holds a webhook - so a test reaching the delivery path would
+have posted to a real channel on every `pytest` run. `tests/conftest.py` now
+removes the variable and stubs the loader for every test that is not marked
+`live`.
+
+Tier-2 slice analysis remains impossible on this dataset: nine of eleven
+tier-2 slices sit under twenty paired cases, because only 41 of 96 dev cases
+carry a reference summary, so a summary-quality regression inside a slice
+cannot be detected here at all.
 
 The one calibration still missing is a human-human baseline on summary
 quality: the 0.672 above is category agreement, so it is unknown whether 0.573

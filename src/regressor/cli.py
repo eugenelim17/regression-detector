@@ -37,6 +37,27 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 from regressor import __version__
+from regressor.alerts import (
+    ACTION_DELIVERY_FAILED,
+    ACTION_FIRED,
+    ALERTS_RELPATH,
+    DEFAULT_SUPPRESSION_HOURS,
+    ENV_WEBHOOK,
+    AlertDecision,
+    AlertError,
+    append_alert_record,
+    decide_alert,
+    decision_payload,
+    default_alerts_path,
+    load_alert_log,
+    load_document,
+    record_for,
+    report_url,
+    send_alert,
+    slack_message,
+    suppression_lines,
+    webhook_from_env,
+)
 from regressor.baseline import (
     BASELINE_RELPATH,
     BaselineError,
@@ -1981,9 +2002,16 @@ def _compare(args: argparse.Namespace) -> int:
         "comparison": comparison_payload(comparison, diffs),
         "slices": None if analysis is None else slice_payload(analysis),
     }
+    # `--json-out` writes the document to a file rather than to stdout, and the
+    # reason is not convenience. `--json` prints through rich, which wraps to
+    # the terminal width and will happily put a newline inside a long string
+    # value - producing output that reads fine and is not valid JSON. Anything
+    # downstream of this document (`regressor alert`, a workflow step) reads
+    # the file.
     for target, render in (
         (args.html, html_diff),
         (args.markdown, markdown_diff),
+        (args.json_out, lambda payload: json.dumps(payload, indent=2, sort_keys=True) + "\n"),
     ):
         if target is not None:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -2030,6 +2058,146 @@ def _compare(args: argparse.Namespace) -> int:
         )
         return 0
     return decision.exit_code
+
+
+# --- alert ------------------------------------------------------------------
+#
+# Reads the document `compare --json-out` wrote; never recomputes it. The alert
+# is the fifth rendering of that one document, and a rendering that recomputed
+# a figure could tell Slack something the pull request comment denies.
+#
+# This command exits 0 when it deliberately sends nothing. A quiet day is the
+# normal case, and an alerter that failed the build on it would be a second,
+# noisier gate. The only non-zero exits are a document that cannot be read
+# (usage) and an alert that was warranted and could not be delivered
+# (infrastructure - the measurement happened, the telling did not).
+
+_ACTION_STYLE = {ACTION_FIRED: "bold red", ACTION_DELIVERY_FAILED: "bold red"}
+
+
+def _print_alert_decision(decision: AlertDecision) -> None:
+    style = _ACTION_STYLE.get(decision.action, "yellow")
+    console.print(
+        f"[{style}]{decision.action}[/{style}] [dim]({decision.verdict})[/dim]  {decision.reason}"
+    )
+    if not decision.findings:
+        console.print("[dim]no measured drop in either tier.[/dim]")
+        return
+    table = Table(title="findings", title_justify="left", header_style="bold")
+    table.add_column("scope")
+    table.add_column("effect", justify="right")
+    table.add_column("n", justify="right")
+    table.add_column("floor", justify="right")
+    table.add_column("bucket")
+    table.add_column("fires")
+    for finding in decision.findings:
+        table.add_row(
+            finding.scope,
+            f"{finding.effect:+.4f} {finding.effect_unit}",
+            str(finding.n),
+            "-" if finding.floor is None else f"{finding.floor:.4f}",
+            finding.bucket,
+            "yes" if finding.eligible else f"[dim]no - {finding.ineligible_reason}[/dim]",
+        )
+    console.print(table)
+
+
+def _alerts_path(args: argparse.Namespace) -> Path:
+    return args.alerts_log if args.alerts_log is not None else default_alerts_path()
+
+
+def _print_alert_history(path: Path) -> int:
+    history = load_alert_log(path)
+    if not history:
+        console.print(f"[dim]no alert has been evaluated yet ({path} does not exist).[/dim]")
+        return 0
+    console.print(f"[bold]{len(history)} evaluation(s)[/bold] [dim]{path}[/dim]\n")
+    for line in suppression_lines(history):
+        console.print(line, highlight=False)
+    return 0
+
+
+def _emit_json(payload: dict[str, Any]) -> None:
+    """Print JSON exactly as written.
+
+    `soft_wrap` and `markup=False` on purpose: rich would otherwise wrap a long
+    string value onto the next line, which stops the output being parseable,
+    and would read square brackets in the text as its own markup.
+    """
+    console.print(
+        json.dumps(payload, indent=2, sort_keys=True), soft_wrap=True, markup=False, highlight=False
+    )
+
+
+def _alert(args: argparse.Namespace) -> int:
+    path = _alerts_path(args)
+    if args.history:
+        return _print_alert_history(path)
+    if args.document is None:
+        console.print("[red]--document is required (or --history to read the log).[/red]")
+        return EXIT_USAGE
+
+    document = load_document(args.document)
+    decision = decide_alert(document, load_alert_log(path), window_hours=args.window_hours)
+    _print_alert_decision(decision)
+
+    if args.dry_run:
+        # Nothing is recorded by a dry run. A recorded dry run would count as
+        # an earlier run and could satisfy the two-consecutive-runs rule by
+        # itself, which is the opposite of what a rehearsal is for.
+        _emit_json(
+            {
+                "decision": decision_payload(decision),
+                "message": slack_message(document, decision, url=report_url(args.report_url)),
+            }
+        )
+        console.print(
+            f"\n[dim]--dry-run: nothing was posted and nothing was recorded in {path}.[/dim]"
+        )
+        return EXIT_OK
+
+    return _deliver_alert(args, document, decision, path)
+
+
+def _deliver_alert(
+    args: argparse.Namespace,
+    document: dict[str, Any],
+    decision: AlertDecision,
+    path: Path,
+) -> int:
+    # The webhook lives in a gitignored .env locally and in a CI secret
+    # otherwise. Loaded here rather than at import, like the provider key, so
+    # that importing the CLI in a test never reaches for the filesystem - and
+    # only on the delivery path, so a dry run cannot touch it at all.
+    load_dotenv(override=False)
+
+    if not decision.should_send:
+        append_alert_record(path, record_for(document, decision))
+        console.print(f"[dim]recorded in {path}; nothing was posted.[/dim]")
+        return EXIT_OK
+
+    if webhook_from_env() is None:
+        console.print(
+            f"[red]{ENV_WEBHOOK} is not set, and this comparison warrants an alert.[/red]\n"
+            f"[dim]The webhook is read from the environment only - there is no flag and no "
+            f"config key for it - so set it in the gitignored .env or as a CI secret. "
+            f"--dry-run prints the message instead.[/dim]"
+        )
+        return EXIT_USAGE
+
+    try:
+        body = send_alert(document, decision, url=report_url(args.report_url))
+    except AlertError as exc:
+        # Recorded as a failed delivery rather than as an alert, so the next
+        # run is free to say the same thing instead of being deduplicated
+        # against a message nobody received.
+        append_alert_record(path, record_for(document, decision, action=ACTION_DELIVERY_FAILED))
+        console.print(f"[red]{exc}[/red]")
+        return EXIT_INFRASTRUCTURE
+
+    append_alert_record(path, record_for(document, decision))
+    console.print(f"[green]posted to Slack[/green] [dim]({body or 'no body'})[/dim]")
+    return EXIT_OK
 
 
 # --- baseline pointer -------------------------------------------------------
@@ -2577,10 +2745,66 @@ def _add_compare_command(
         default=None,
         help="also write the diff as a self-contained HTML page, for a build artifact",
     )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="also write the whole diff as one JSON file, for `regressor alert` to read",
+    )
     _add_policy_flag(parser)
     _add_db_flag(parser)
     _add_report_flag(parser)
     _add_baseline_flag(parser)
+
+
+def _add_alert_command(
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
+    parser = subparsers.add_parser(
+        "alert",
+        help="post a confirmed regression to Slack (BLOCK, or WARN twice in a row)",
+    )
+    parser.add_argument(
+        "--document",
+        type=Path,
+        default=None,
+        help="the comparison document written by `compare --json-out`",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the decision and the Block Kit message to stdout; post nothing, record nothing",
+    )
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help="print every past evaluation and why it sent or did not send",
+    )
+    parser.add_argument(
+        "--window-hours",
+        type=float,
+        default=DEFAULT_SUPPRESSION_HOURS,
+        help=(
+            f"suppress repeats of the same finding for this long "
+            f"(default: {DEFAULT_SUPPRESSION_HOURS:g}). Unlike the thresholds this is a "
+            f"convention, not a measurement"
+        ),
+    )
+    parser.add_argument(
+        "--report-url",
+        default=None,
+        help="link to put in the message (default: the GitHub Actions run, when in CI)",
+    )
+    parser.add_argument(
+        "--alerts-log",
+        type=Path,
+        default=None,
+        help=f"where past evaluations are recorded (default: ./{ALERTS_RELPATH.as_posix()})",
+    )
+    # There is deliberately no flag for the webhook URL. It is a credential and
+    # comes from $SLACK_WEBHOOK_URL only: an option would put it in shell
+    # history, in a CI log's command echo, and in the process table. A test
+    # greps the package to keep it that way.
 
 
 def _add_policy_flag(target: argparse.ArgumentParser) -> None:
@@ -2661,6 +2885,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_baseline_commands(subparsers)
     _add_compare_command(subparsers)
     _add_policy_command(subparsers)
+    _add_alert_command(subparsers)
     return parser
 
 
@@ -2677,10 +2902,12 @@ def _print_status() -> None:
     console.print("  regressor promote <run_id>                 pin a run as production")
     console.print("  regressor policy [--write]                 show the decision thresholds")
     console.print("  regressor compare <run_id>                 diff against the baseline")
+    console.print("  regressor alert --document <path>          post a confirmed regression")
     console.print(
         "\n[dim]`compare` exits 1 on BLOCK and 0 otherwise; --json emits the whole diff as "
         "one document. Promotion is never automatic: the pointer moves only when a person "
-        "runs `promote`. Slack alerting arrives in a later session.[/dim]"
+        "runs `promote`. `alert` fires on BLOCK, or on a WARN two consecutive runs agree "
+        "on, and reads $SLACK_WEBHOOK_URL from the environment only.[/dim]"
     )
 
 
@@ -2754,6 +2981,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "promote": _promote,
     "compare": _compare,
     "policy": _policy,
+    "alert": _alert,
 }
 
 
@@ -2783,6 +3011,7 @@ def main(argv: list[str] | None = None) -> int:
         BaselineError,
         ComparisonError,
         PolicyError,
+        AlertError,
     ) as exc:
         # Every one of these means an input was wrong - a missing prompt file, an
         # unpriced model under a ceiling, a run id that is not there. They are

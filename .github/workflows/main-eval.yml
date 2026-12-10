@@ -116,6 +116,19 @@ jobs:
           set -e
           bash .github/exit-triage.sh "$code" "candidate run"
 
+      # The alert log is the only state `alert` carries between runs, and the
+      # two-consecutive-runs rule is a question about history. Restored before
+      # the comparison and saved after it, under a rolling key: the exact key
+      # never hits, `restore-keys` picks up the newest earlier one, and a miss
+      # is survivable - no recorded history means a WARN reads as a first
+      # sighting and holds, which is the quiet direction to fail.
+      - name: Restore the alert history
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .regressor/alerts.jsonl
+          key: regressor-alerts-${{ github.run_id }}
+          restore-keys: regressor-alerts-
+
       - name: Compare and gate
         id: compare
         run: |
@@ -126,6 +139,7 @@ jobs:
             --split "$SPLIT" \
             --html .ci/report.html \
             --markdown .ci/report.md \
+            --json-out .ci/report.json \
             | tee .ci/compare.txt
           code=${PIPESTATUS[0]}
           set -e
@@ -135,6 +149,61 @@ jobs:
             cat .ci/report.md
           } >> "$GITHUB_STEP_SUMMARY"
           bash .github/exit-triage.sh "$code" "comparison"
+
+      # `always()`, because the step before this one fails the build on a BLOCK
+      # and a BLOCK is precisely what somebody needs to be told about. The
+      # alerter decides for itself whether this is worth sending: BLOCK, or a
+      # WARN this run and the previous one agree on, deduplicated against what
+      # has already been said. It exits 0 when it deliberately sends nothing.
+      #
+      # The missing-secret case is handled in the shell rather than in an `if`
+      # expression. A step's own `env:` block is not reliably visible to its
+      # own `if`, and the failure mode of getting that wrong is silent - the
+      # step never runs and nothing says so. With no webhook configured the
+      # command would exit 2, which would turn an unset secret into a failed
+      # build on every push, so the guard has to be right.
+      - name: Alert Slack on a confirmed regression
+        if: always()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+            echo "::notice::SLACK_WEBHOOK_URL is not configured, so no alert was sent"
+            exit 0
+          fi
+          # The comparison can fail before it writes the document - a run id
+          # that is not there, two runs that cannot be compared at all. There
+          # is then nothing to alert on, and a second failure on top of the
+          # first would only obscure it.
+          if [ ! -f .ci/report.json ]; then
+            echo "::notice::no comparison document was written, so there is nothing to alert on"
+            exit 0
+          fi
+          set +e
+          uv run regressor alert --document .ci/report.json | tee .ci/alert.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "### Alerting"
+            echo
+            echo '```'
+            cat .ci/alert.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 3 means the alert was warranted and could not be delivered, which
+          # is the same class of problem as a run that could not measure: the
+          # work happened, the reporting did not.
+          bash .github/exit-triage.sh "$code" "alerting"
+
+      - name: Save the alert history
+        # Unconditionally, and after the alerter has written to it. Skipping
+        # this on a failed build would lose the record of the run that warned,
+        # which is exactly the record the next run needs to confirm it.
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .regressor/alerts.jsonl
+          key: regressor-alerts-${{ github.run_id }}
 
       - name: Upload the run log and the report
         # `always()` on purpose. The artifacts are most useful on the run that
@@ -150,6 +219,8 @@ jobs:
             .regressor/runs.db
             .ci/report.html
             .ci/report.md
+            .ci/report.json
             .ci/compare.txt
+            .ci/alert.txt
           if-no-files-found: error
           retention-days: 30

@@ -16,12 +16,12 @@ git config core.hooksPath .githooks    # enable the secret-scanning pre-commit h
 uv run pytest
 ```
 
-Status: running in CI. The dataset is authored and locked, the instruments are
-calibrated, and a candidate run is compared against a pinned baseline and
-gated on the result — on pull requests and on every push to main. Slack
-alerting is the one piece not built: the gate decides and explains itself on
-the terminal, as JSON, as a pull request comment and as an uploaded HTML
-report, but nothing posts a verdict to Slack.
+Status: complete and running in CI. The dataset is authored and locked, the
+instruments are calibrated, a candidate run is compared against a pinned
+baseline and gated on the result — on pull requests and on every push to main
+— and a confirmed regression is posted to Slack. The gate explains itself on
+the terminal, as JSON, as a pull request comment, as an uploaded HTML report
+and as a Block Kit message, all rendered from one document.
 
 ## The golden dataset
 
@@ -389,7 +389,7 @@ in-progress runs on the same ref, and pass `--budget-usd`.
 | workflow | trigger | what it measures | cost |
 |---|---|---|---|
 | `pr-smoke` | PRs touching `prompts/**` or `src/**` | tier 1 only, no judge. Posts the comparison as a PR comment | $0.025 measured |
-| `main-eval` | push to `main` | both tiers, judged. Uploads the run log and an HTML report. **A BLOCK fails the job** | ~$0.18 |
+| `main-eval` | push to `main` | both tiers, judged. Uploads the run log and an HTML report, and alerts Slack on a confirmed regression. **A BLOCK fails the job** | ~$0.18 |
 | `nightly` | manual (`workflow_dispatch`) | 5 samples for variance, plus a fresh noise floor checked against the committed one | ~$1.40, estimated — never run |
 
 `nightly` is deliberately not scheduled. Its `schedule` trigger is commented
@@ -473,3 +473,83 @@ noise, but four one-directional flips is below the six needed to reach
 significance at any n, so the test cannot distinguish it from zero. The gate
 says "something moved and I cannot prove it", which is the honest answer, and
 names the four emails so the next attempt starts from evidence.
+
+## Alerting
+
+`regressor alert` is the only output that interrupts somebody, so most of it
+is about not sending. It reads the document `compare --json-out` wrote — the
+same document the pull request comment and the HTML report are rendered from,
+so no two renderings can disagree about what happened.
+
+**It fires on BLOCK, or on a WARN that two consecutive runs both produced.**
+That rule is the WARN above. A single WARN is one draw of a noisy instrument:
+tier 1 spans 2.1 points over ten repeats of an unchanged prompt, so a WARN a
+little outside that is what an unlucky pair of runs looks like. The cheapest
+evidence that it is not is the same finding surviving an independent repeat.
+BLOCK needs no second run, because the policy has already certified the drop
+as outside the measured floor *and* distinguishable from zero — an alerter
+that asked for a repeat would mean the gate and the alert disagreed about
+whether the build should have failed.
+
+A WARN that rests only on a caveat — a changed rubric, a widened dataset —
+never alerts, however many times it repeats. It is a statement about how to
+read the comparison, not evidence that quality fell, and there is no effect to
+confirm.
+
+**Deduplication keys on identity, not on value.** The fingerprint is
+`(scope, direction, magnitude bucket)`, where the bucket is a multiple of the
+measured noise floor and the bands double in width:
+
+```
+tier1:category_match|drop|2-4x      # the -4.17pp WARN above
+slice:short:tier1|drop|4-8x
+```
+
+Raw effect sizes would never match. The same regression re-measured moves by
+up to a floor on its own, so a value-keyed fingerprint would look new on every
+run and suppress nothing — which is how a channel gets muted. Bands that
+double mean a regression has to actually grow before it is allowed to
+interrupt again, and the test for that is in `tests/test_alerts.py`.
+
+Every evaluation is appended to `.regressor/alerts.jsonl`, including the ones
+that sent nothing and why:
+
+```
+$ uv run regressor alert --history
+1 evaluation(s) .regressor/alerts.jsonl
+
+2026-12-10T04:59:20+00:00  held_inside_instrument  WARN  run_20261209T160402Z_7bc3cb
+  WARN, but no finding is distinguishable from the instrument:
+  tier2:summary_quality -0.0244 (at or inside the measured noise floor)
+```
+
+That one is real, and it is the alerter refusing to send on two deliberately
+identical runs: the verdict was WARN because neither run changed anything, and
+the only thing that moved was the judge, by less than its own measured drift.
+
+"Why didn't I get an alert?" is the question an alerter has to be able to
+answer about itself. That file is also the state the two-consecutive-runs rule
+reads, which is why `main-eval` carries it between runs in the Actions cache —
+and why a cache miss is survivable: no history means a WARN reads as a first
+sighting and holds, which is the quiet direction to fail.
+
+One number in here is a convention rather than a measurement, and it is worth
+saying so: the 24-hour suppression window. Nothing in this project measures
+how long a regression stays interesting, so unlike every threshold in
+`policy.json` that figure cannot be defended by pointing at a calibration.
+That is exactly why it is configurable, and why every suppression it causes is
+written down.
+
+The message carries the verdict, both tiers with their intervals, the slices
+that survived the correction with their q-values, and the three worst flipped
+cases inline — truncated input, both outputs, both judged scores, the judge's
+reason — because an aggregate cannot be acted on. `--dry-run` prints the whole
+Block Kit payload and posts nothing.
+
+The webhook is read from `$SLACK_WEBHOOK_URL` and nowhere else. There is
+deliberately no `--webhook` flag — a credential in a flag lands in shell
+history, in a CI log's command echo and in the process table — and a test
+greps the package to keep it that way. Nothing raised from the alerter carries
+the URL either: `httpx` puts the request URL in the string form of most of its
+exceptions, so every failure is re-raised with a message the module composed
+itself and with the exception chain dropped.

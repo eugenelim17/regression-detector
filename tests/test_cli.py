@@ -11,9 +11,21 @@ from pathlib import Path
 
 import pytest
 
+from regressor.alerts import (
+    ACTION_DELIVERY_FAILED,
+    ACTION_FIRED,
+    ENV_WEBHOOK,
+    AlertError,
+)
 from regressor.baseline import load_pointer
 from regressor.calibration import load_human_labels
-from regressor.cli import EXIT_INFRASTRUCTURE, EXIT_REGRESSION, _select_examples, main
+from regressor.cli import (
+    EXIT_INFRASTRUCTURE,
+    EXIT_REGRESSION,
+    EXIT_USAGE,
+    _select_examples,
+    main,
+)
 from regressor.dataset import (
     DATASET_FILENAME,
     SECONDARY_FILENAME,
@@ -1450,3 +1462,177 @@ def test_calibrate_annotators_reports_an_interval_too(
     assert "interval" in out
     report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
     assert report["sections"]["annotators"]["agreement"]["kappa_ci"] is not None
+
+
+# --- alert ------------------------------------------------------------------
+
+
+def alert_argv(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "alert",
+        "--document",
+        str(tmp_path / "out" / "diff.json"),
+        "--alerts-log",
+        str(tmp_path / "alerts.jsonl"),
+        *extra,
+    ]
+
+
+def written_document(tmp_path: Path) -> Path:
+    """Run a real comparison and keep the document it emitted.
+
+    Deliberately not a hand-built fixture: the alerter's whole claim is that it
+    reads the same document the other renderings do, and a fixture would let
+    the two drift apart without a test noticing.
+    """
+    dataset_with(tmp_path, golden("gold_0001", expected="billing"))
+    write_floor(tmp_path)
+    two_runs_in(tmp_path / "runs.db")
+    path = tmp_path / "out" / "diff.json"
+    main(compare_argv(tmp_path, "--json-out", str(path)))
+    return path
+
+
+def test_compare_json_out_writes_a_parseable_document(tmp_path: Path) -> None:
+    """A file rather than stdout, and that is not for convenience.
+
+    `--json` prints through rich, which wraps to the terminal width and will
+    put a newline inside a long string value - output that reads fine and is
+    not valid JSON.
+    """
+    path = written_document(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["verdict"] in {"PASS", "WARN", "BLOCK"}
+    assert payload["comparison"]["flipped"][0]["input_excerpt"]
+
+
+def test_alert_dry_run_prints_the_message_and_records_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A rehearsal must not count as a run.
+
+    A recorded dry run would be an earlier evaluation, and two of them would
+    satisfy the two-consecutive-runs rule by themselves.
+    """
+    written_document(tmp_path)
+    capsys.readouterr()
+
+    code = main(alert_argv(tmp_path, "--dry-run"))
+    out = capsys.readouterr().out
+
+    assert code == 0
+    payload = json.loads(out[out.index("{") : out.rindex("}") + 1])
+    assert payload["decision"]["action"]
+    assert payload["message"]["blocks"][0]["type"] == "header"
+    assert not (tmp_path / "alerts.jsonl").exists()
+
+
+def test_alert_records_every_evaluation_that_sent_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    written_document(tmp_path)
+    capsys.readouterr()
+
+    code = main(alert_argv(tmp_path))
+    assert code == 0
+    capsys.readouterr()
+
+    lines = (tmp_path / "alerts.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["action"].startswith("held")
+
+    history = main(alert_argv(tmp_path, "--history"))
+    assert history == 0
+    assert "held" in capsys.readouterr().out
+
+
+def test_alert_refuses_to_fire_with_no_webhook_configured(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A usage error, not a silent success.
+
+    Nothing was sent and something should have been, so exiting 0 would make a
+    missing secret indistinguishable from a quiet day.
+    """
+    document = written_document(tmp_path)
+    capsys.readouterr()
+    # The real .env and the real variable are already out of reach: see the
+    # autouse fixture in conftest.py, which is what stops a test on the
+    # delivery path from posting to a live channel.
+    monkeypatch.delenv(ENV_WEBHOOK, raising=False)
+    # One case of one broke: BLOCK is the only verdict that fires first time.
+    payload = json.loads(document.read_text(encoding="utf-8"))
+    payload["verdict"] = "BLOCK"
+    document.write_text(json.dumps(payload), encoding="utf-8")
+
+    code = main(alert_argv(tmp_path))
+    out = capsys.readouterr().out
+
+    assert code == EXIT_USAGE
+    assert ENV_WEBHOOK in out
+    assert "--dry-run" in out
+
+
+def test_a_failed_delivery_is_infrastructure_and_does_not_deduplicate_the_retry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The alert was warranted and did not arrive.
+
+    Recorded as a failed delivery rather than as an alert, so the next run is
+    free to say the same thing instead of being suppressed as a duplicate of a
+    message nobody received.
+    """
+    document = written_document(tmp_path)
+    capsys.readouterr()
+    monkeypatch.setenv(ENV_WEBHOOK, "https://hooks.slack.test/T0/B0/secret")
+    payload = json.loads(document.read_text(encoding="utf-8"))
+    payload["verdict"] = "BLOCK"
+    document.write_text(json.dumps(payload), encoding="utf-8")
+
+    def refuse(*_args: object, **_kwargs: object) -> str:
+        raise AlertError("the Slack webhook could not be reached (ConnectError)")
+
+    monkeypatch.setattr("regressor.cli.send_alert", refuse)
+
+    code = main(alert_argv(tmp_path))
+    out = capsys.readouterr().out
+
+    assert code == EXIT_INFRASTRUCTURE
+    assert "could not be reached" in out
+    assert "hooks.slack.test" not in out
+    recorded = json.loads((tmp_path / "alerts.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert recorded["action"] == ACTION_DELIVERY_FAILED
+
+
+def test_alert_posts_and_records_the_fire(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    document = written_document(tmp_path)
+    capsys.readouterr()
+    monkeypatch.setenv(ENV_WEBHOOK, "https://hooks.slack.test/T0/B0/secret")
+    payload = json.loads(document.read_text(encoding="utf-8"))
+    payload["verdict"] = "BLOCK"
+    document.write_text(json.dumps(payload), encoding="utf-8")
+
+    sent: list[dict[str, object]] = []
+
+    def capture(doc: dict[str, object], _decision: object, **_kwargs: object) -> str:
+        sent.append(doc)
+        return "ok"
+
+    monkeypatch.setattr("regressor.cli.send_alert", capture)
+
+    assert main(alert_argv(tmp_path)) == 0
+    assert "posted to Slack" in capsys.readouterr().out
+    assert sent
+    recorded = json.loads((tmp_path / "alerts.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert recorded["action"] == ACTION_FIRED
+    assert recorded["verdict"] == "BLOCK"
+
+
+def test_alert_needs_a_document_or_history(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = main(["alert", "--alerts-log", str(tmp_path / "alerts.jsonl")])
+    assert code == EXIT_USAGE
+    assert "--document is required" in capsys.readouterr().out
