@@ -185,7 +185,7 @@ uv run regressor compare <run_id>              # structured diff against the bas
 uv run regressor compare <run_id> --json       # the same diff as one document
 uv run regressor compare <run_id> --no-gate    # report without failing the build
 uv run regressor compare <run_id> --json-out report.json  # that document, as a file
-uv run regressor compare <run_id> --html reports/report.html  # the published page
+uv run regressor compare <run_id> --html            # the page, to reports/report.html
 uv run regressor compare <run_id> --markdown comment.md       # the PR comment
 
 # Alert, from the document `compare --json-out` wrote. Never from a flag: the

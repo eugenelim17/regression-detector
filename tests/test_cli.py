@@ -24,6 +24,7 @@ from regressor.cli import (
     EXIT_REGRESSION,
     EXIT_USAGE,
     _select_examples,
+    build_parser,
     main,
 )
 from regressor.dataset import (
@@ -33,6 +34,7 @@ from regressor.dataset import (
     load_examples,
 )
 from regressor.judge import JudgeConfig
+from regressor.report import HTML_REPORT_RELPATH
 from regressor.runner import RunnerConfig, run_eval
 from regressor.store import KIND_CALIBRATION, ResultRow, RunRecord, open_store, utc_now_iso
 from tests.factories import MODEL, UNPRICED_MODEL, golden, prompt_config
@@ -1636,3 +1638,40 @@ def test_alert_needs_a_document_or_history(
     code = main(["alert", "--alerts-log", str(tmp_path / "alerts.jsonl")])
     assert code == EXIT_USAGE
     assert "--document is required" in capsys.readouterr().out
+
+
+def test_compare_html_defaults_to_the_reports_directory(tmp_path: Path) -> None:
+    """`--html` with no path writes where a report conventionally lives.
+
+    The flag still takes one, because CI writes into its own scratch
+    directory; the default exists so that producing a report by hand is not an
+    exercise in remembering a path.
+    """
+    dataset_with(tmp_path, golden("gold_0001", expected="billing"))
+    write_floor(tmp_path)
+    two_runs_in(tmp_path / "runs.db")
+
+    parsed = build_parser().parse_args(compare_argv(tmp_path, "--html"))
+    assert parsed.html == HTML_REPORT_RELPATH
+    explicit = build_parser().parse_args(compare_argv(tmp_path, "--html", "elsewhere/page.html"))
+    assert explicit.html == Path("elsewhere/page.html")
+
+
+def test_compare_writes_the_full_report_when_asked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The HTML rendering is the published report, calibration panel and all."""
+    dataset_with(tmp_path, golden("gold_0001", expected="billing"))
+    write_floor(tmp_path)
+    two_runs_in(tmp_path / "runs.db")
+
+    code = main(compare_argv(tmp_path, "--html", str(tmp_path / "out" / "page.html")))
+    capsys.readouterr()
+    assert code == 0
+
+    page = (tmp_path / "out" / "page.html").read_text(encoding="utf-8")
+    assert page.startswith("<!doctype html>")
+    # The instruments come before the results, and nothing is fetched.
+    assert page.index("Calibration") < page.index("Per tier")
+    assert "https://" not in page
+    assert "<script" not in page

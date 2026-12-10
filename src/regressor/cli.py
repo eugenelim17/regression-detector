@@ -154,6 +154,7 @@ from regressor.pricing import PricingError
 from regressor.prompts import PromptError, load_prompt_by_id
 from regressor.render import markdown_diff
 from regressor.report import (
+    HTML_REPORT_RELPATH,
     TREND_RUNS,
     render_report,
     trend_payload,
@@ -2788,8 +2789,13 @@ def _add_compare_command(
     parser.add_argument(
         "--html",
         type=Path,
+        nargs="?",
+        const=HTML_REPORT_RELPATH,
         default=None,
-        help="also write the diff as a self-contained HTML page, for a build artifact",
+        help=(
+            f"also write the full report as a self-contained HTML page "
+            f"(bare --html writes ./{HTML_REPORT_RELPATH.as_posix()})"
+        ),
     )
     parser.add_argument(
         "--json-out",
