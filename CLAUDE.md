@@ -884,6 +884,79 @@ the email text of every changed case, which is this repository's own authored
 prose and already public in `data/golden/`; no raw corpus row is committed
 anywhere here, and if that ever changes, that workflow is what has to change.
 
+Session 10 complete: the case studies and the README. Three experiments were
+run to produce them, and all three are reproducible from committed prompt files
+and recorded runs.
+
+**The model migration.** `prompts/v1_baseline_gpt41mini.yaml` is v1_baseline's
+prompt, byte-identical, pinned to gpt-4.1-mini-2025-04-14 instead of
+gpt-4o-mini-2024-07-18. Because `content_hash` excludes `model_snapshot`, both
+sides hash their prompt to 336a2d6508d6 and the comparison has one variable in
+it - which is the first time that design choice has been exercised for the
+purpose it was made for. Run run_20261210T173144Z_da0409 against the pinned
+baseline: tier 1 87.50% -> 88.54%, +1.04pp, p = 1.0000, inside the floor; tier
+2 4.512 -> 4.659, +0.146 points, 95% CI [+0.000, +0.317]. PASS, correctly.
+
+And the finding the aggregate hides: **b = 6 newly broken, c = 7 newly fixed**.
+Thirteen of ninety-six cases changed verdict for a net gain of one. The
+migration did not leave quality where it was, it swapped which inputs work, and
+the only reason that is visible is that the comparison reports b and c
+separately and names the cases. Three of the six breaks went to `general` and
+six of the seven fixes came from `general`, so the migration improves the
+pinned configuration's known failure mode while introducing a smaller version
+of it in the other direction. No slice survived Benjamini-Hochberg across 12
+tier-1 and 11 tier-2 hypotheses; the lowest q was 0.0924. That is the
+correction's bill, and it is reported as such rather than as "no slice
+regressed".
+
+**The detectability boundary, measured from both sides.** Two prompt edits of
+the same kind, differing only in reach.
+`prompts/v5_password_is_technical.yaml` adds one clause routing password
+emails to technical: run run_20261210T173448Z_e07476 gives -2.08pp, b = 2,
+c = 0, p = 0.5000, PASS with no reasons at all. Invisible three times over -
+the effect lands exactly on the 2.08pp floor, two one-directional flips cannot
+reach significance at any n, and `mde_mcnemar` declines to produce an MDE for
+that discordant rate at all, noting it would take about 374 cases.
+`prompts/v4_auth_is_technical.yaml` is the same idea naming reset links and
+verification codes too: run run_20261210T173334Z_c25874 gives -7.29pp, b = 8,
+c = 1, p = 0.0391, BLOCK. Eight flips clear the floor of six, so the same
+mistake is caught at 8% of inputs and not at 2%.
+
+v4 also recorded a **failed prediction**, which is why it is kept rather than
+corrected. Its blast radius was estimated at four cases by counting dev cases
+that mention a password; it broke eight, because the sentence also named reset
+links and verification codes and eight dev cases mention verification.
+Reasoning about the reach of a one-sentence prompt edit was wrong by a factor
+of two and measuring it was not, which is this repository's own argument
+arriving by accident.
+
+The README was rewritten to the structure the session asked for: what this is,
+instrument reliability including a plain statement of what cannot be detected,
+the two case studies, the architecture and the two-tier rationale, the design
+decisions with their tradeoffs, and setup. Every figure in it was checked
+against `reports/calibration.json` or a stored run by a script that compared 43
+claims against their sources; all 43 matched. The dataset provenance and the
+simulation-validation results were folded in as subsections rather than
+dropped, since the structure asked for sections rather than forbidding others.
+
+The repository is now **public**, which is what makes the Pages URL reachable:
+Pages on a private repository needs a paid plan. Going public was preceded by
+an audit of all thirty commits - eight credential patterns, every path ever
+added, author identity, blob sizes, and the published data for corpus residue
+and PII. It found nothing: `.env` was never committed, no shortlist or keepers
+file ever was, the authored emails carry no @handles, hashtags or t.co links,
+and the author identity was already GitHub's noreply alias rather than a
+personal address.
+
+Two consequences of being public are worth knowing. Fork pull requests do not
+receive repository secrets, so `pr-smoke` on a fork fails at the provider call
+with exit 3 - fail-closed, and no stranger can spend the project's budget. And
+the locked holdout is now readable by anyone, including crawlers; its purpose
+survives as long as nobody tunes on it, but a future model trained on this
+repository could memorise those 24 cases, which would quietly inflate holdout
+scores. That is a reason the budget does not refill, not a reason to withdraw
+it.
+
 Tier-2 slice analysis remains impossible on this dataset: nine of eleven
 tier-2 slices sit under twenty paired cases, because only 41 of 96 dev cases
 carry a reference summary, so a summary-quality regression inside a slice
