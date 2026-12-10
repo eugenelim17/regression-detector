@@ -51,6 +51,21 @@ license a threshold of any size. Tier 1 moved between 85.42% and 87.50% with
 nothing changed at all. Tier 2 moved between 4.439 and 4.561. `parse_valid` was
 100.0% on all ten repeats, sd 0.
 
+That floor has been re-measured once since, independently: the `nightly`
+workflow ran ten fresh repeats on a CI runner for $0.9076 and reported a
+`category_match` mean of 0.86771 against the committed 5th-95th percentile band
+of 0.8542-0.8750, and a span of 0.02083 - the committed span to five decimal
+places. Tier 2 came back with a mean of 4.46585 inside the committed band and a
+span of 0.09756, narrower than the committed 0.12195, which is why the larger
+committed value is kept: a span is a minimum rather than an estimate, and ten
+repeats do not reach the tail. Nothing was overwritten. A job that silently
+refreshed the committed floor would move every derived threshold with no diff
+for anyone to read.
+
+The same run measured within-run variance that the floor cannot see, by
+evaluating the pinned configuration at five samples per case: 87.1% over 480
+case-samples for tier 1, and 4.45 over 205 judged samples for tier 2.
+
 ### What this system cannot detect
 
 Stated plainly, because it is the most important limitation here and it is not
@@ -593,7 +608,7 @@ uv run regressor calibrate annotators
 | `ci` | push, PR | ruff, mypy strict, pytest, docker build | free |
 | `pr-smoke` | PRs touching `prompts/**` or `src/**` | tier 1 only, candidate resolved from the diff, posts the comparison as a PR comment | $0.025 measured |
 | `main-eval` | push to `main` | both tiers, two independent draws of the pinned configuration, gates the build, alerts Slack | $0.18 measured |
-| `nightly` | manual only | 5 samples for variance, plus a fresh noise floor checked against the committed one | ~$1.40, never run |
+| `nightly` | manual only | 5 samples for variance, plus a fresh noise floor checked against the committed one | $1.36 measured |
 | `gh-pages` | after `main-eval` | publishes that run's report; measures nothing itself | free |
 
 CI cannot use the pinned run id, because `data/baseline.json` is committed and

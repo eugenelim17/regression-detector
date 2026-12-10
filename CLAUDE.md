@@ -737,7 +737,20 @@ not about how they format it.
 
 `nightly.yml` is `workflow_dispatch` only, with its `schedule` commented out,
 because it is the most expensive of the three and a schedule nobody switched on
-deliberately is a standing charge nobody agreed to. It has never run.
+deliberately is a standing charge nobody agreed to.
+
+It has now been run once, deliberately, for $1.3614 - $0.4538 for the sampled
+run and $0.9076 for ten fresh repeats - which is what retired the last
+unexercised path in the project. The drift check is the part worth recording:
+the fresh `category_match` mean of 0.86771 landed inside the committed
+0.8542-0.8750 band and the fresh span came back as 0.02083, the committed span
+to five decimal places. Tier 2's fresh span was 0.09756 against a committed
+0.12195, so the larger committed value was kept - a span is a minimum, and ten
+repeats do not reach the tail. "The committed floor still describes this
+provider. Nothing was overwritten." That is an independent confirmation, on a
+different machine a day later, of the one number every threshold in this
+project derives from. The sampled run also measured what the floor cannot:
+87.1% over 480 case-samples at five samples per case.
 
 Measured in production: `pr-smoke` finishes in 51 seconds for $0.025,
 `main-eval` in a few minutes for $0.18. The gate has caught one real
