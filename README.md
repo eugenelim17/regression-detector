@@ -16,12 +16,12 @@ git config core.hooksPath .githooks    # enable the secret-scanning pre-commit h
 uv run pytest
 ```
 
-Status: dataset authored and locked, evaluation engine built, instruments
-calibrated, and regression detection working end to end — a candidate run can
-be compared against a pinned baseline and gated on the result. Slack alerting
-and a rendered run report are not implemented yet: the gate decides and
-explains itself on the terminal or as JSON, but nothing posts that verdict
-anywhere.
+Status: running in CI. The dataset is authored and locked, the instruments are
+calibrated, and a candidate run is compared against a pinned baseline and
+gated on the result — on pull requests and on every push to main. Slack
+alerting is the one piece not built: the gate decides and explains itself on
+the terminal, as JSON, as a pull request comment and as an uploaded HTML
+report, but nothing posts a verdict to Slack.
 
 ## The golden dataset
 
@@ -380,3 +380,96 @@ mutations now fail.
   repeated measurements of one case, not independent pairs; collapsing them is
   a modelling decision with more than one right answer, so it is refused rather
   than made silently.
+
+## Running it in CI
+
+Three workflows. All of them take the key from repository secrets, cancel
+in-progress runs on the same ref, and pass `--budget-usd`.
+
+| workflow | trigger | what it measures | cost |
+|---|---|---|---|
+| `pr-smoke` | PRs touching `prompts/**` or `src/**` | tier 1 only, no judge. Posts the comparison as a PR comment | $0.025 measured |
+| `main-eval` | push to `main` | both tiers, judged. Uploads the run log and an HTML report. **A BLOCK fails the job** | ~$0.18 |
+| `nightly` | manual (`workflow_dispatch`) | 5 samples for variance, plus a fresh noise floor checked against the committed one | ~$1.40, estimated — never run |
+
+`nightly` is deliberately not scheduled. Its `schedule` trigger is commented
+out, because it is the expensive one and a schedule nobody switched on
+deliberately is a standing charge nobody agreed to.
+
+### The baseline problem CI has to solve
+
+`data/baseline.json` is committed and `.regressor/runs.db` is gitignored, so a
+CI runner has the pinned run id and none of the runs. What survives a fresh
+checkout is the *configuration*, so `regressor run --from-baseline` re-runs it
+— and refuses if the prompt no longer hashes to what was promoted. Without that
+check, editing a prompt and forgetting to re-promote would leave CI reporting a
+regression measured against a different prompt, which is worse than no
+measurement.
+
+The workflows recover that prompt from the commit the pointer names, not from
+the pull request's tree. A PR that edits the prompt in place would otherwise be
+compared against itself.
+
+The two jobs resolve the *candidate* differently, and the difference is the
+point. `pr-smoke` takes it from the PR diff, so a new `v2_*.yaml` is measured
+rather than ignored — the first version hardcoded the pinned id and would have
+compared a new prompt against itself, reporting "nothing changed". `main-eval`
+uses the pinned id on purpose: `main` is production, production is whatever is
+pinned, and a prompt that has landed without being promoted is not running
+anywhere. That makes `main-eval` a drift monitor — two independent draws of one
+configuration, which is exactly what the σ√2 threshold was derived for — and
+it is why its candidate runs `--no-cache`. Served from the baseline's cache it
+could only ever detect a change in the graders, never the provider moving
+underneath.
+
+Two changed prompts in one PR is refused rather than guessed at. A delta can be
+attributed to one change at a time; picking one of two silently would hand back
+a number nobody could attribute to either.
+
+### An outage is not a regression
+
+The exit code says which:
+
+| code | meaning | what CI does |
+|---|---|---|
+| 0 | measured, nothing blocked | continue |
+| 1 | a regression past a measured threshold | fail the build — this is a finding |
+| 2 | usage error | pass through |
+| 3 | **the measurement did not happen** | error the job, distinctly |
+
+Code 3 exists because of how this harness scores a failed call. A call that
+never completes leaves the case with no response, and a case with no response
+fails *every* deterministic grader — `parse_valid` to zero, `category_match` to
+zero. So a provider outage does not look like a dip; it looks like a total
+quality collapse, the most alarming shape a non-finding can take. Sharing a
+code with a real regression would send someone to read a diff that explains
+nothing, and would write a provider's bad afternoon into this project's history
+as a quality event. A budget abort takes the same code: an aborted run graded a
+subset, so its aggregates describe a different evaluation rather than a worse
+one.
+
+"Fail open" here means open on the *quality question* — an outage never
+produces a regression verdict. It does not mean the job goes green. A build
+that cannot measure is not a build that passed.
+`.github/exit-triage.sh` holds that reasoning and the mapping.
+
+### It has caught a real one
+
+The first pull request to change the prompt was an attempt to fix a measured
+failure mode: of the twelve tier-1 misses on the dev split, nine predicted
+`general`, so the instruction was edited to say `general` is the residual
+category. `pr-smoke` finished in **51 seconds** and reported:
+
+```
+⚠️ WARN
+tier 1  category_match  96  87.5% → 83.3%  −4.17pp (−4 cases)  p=0.1250
+        outside the measured noise floor
+```
+
+It made things worse, and three of the four newly broken cases flipped *to*
+`general` — the opposite of the intent. WARN rather than BLOCK is the design
+working: the effect is outside the 2.08pp noise floor so it is not instrument
+noise, but four one-directional flips is below the six needed to reach
+significance at any n, so the test cannot distinguish it from zero. The gate
+says "something moved and I cannot prove it", which is the honest answer, and
+names the four emails so the next attempt starts from evidence.

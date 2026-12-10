@@ -56,6 +56,52 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen
 
+      - name: Decide which prompt is the candidate
+        id: candidate
+        # The candidate is whichever prompt the pull request actually touched,
+        # not the pinned id. Assuming the pinned id was a trap: this project's
+        # prompts are versioned files, so an improvement is as likely to arrive
+        # as a new `v2_*.yaml` as an edit to `v1_baseline.yaml` - and with the
+        # pinned id hardcoded, a new file would have been compared against
+        # itself and reported as "nothing changed". Silently useless, for
+        # exactly the workflow the design implies.
+        #
+        # A pull request that touches no prompt at all - a change to a grader
+        # or the runner - falls back to the pinned id on purpose. The response
+        # cache then serves both sides from the same stored answers, so the
+        # graders re-run over identical responses and the comparison isolates
+        # the code change from model noise.
+        #
+        # Two changed prompts is refused rather than guessed at. CLAUDE.md asks
+        # for one variable at a time precisely so a delta can be attributed,
+        # and picking one of two silently would hand back a number nobody could
+        # attribute to either.
+        run: |
+          pinned="$(python3 -c "import json;print(json.load(open('data/baseline.json'))['prompt_id'])")"
+          mapfile -t touched < <(
+            gh pr diff "${{ github.event.pull_request.number }}" --name-only               | grep -E '^prompts/.*\.yaml$' || true
+          )
+          existing=()
+          for file in "${touched[@]:-}"; do
+            [ -n "$file" ] && [ -f "$file" ] && existing+=("$file")
+          done
+
+          case "${#existing[@]}" in
+          0)
+            echo "No prompt changed; comparing the pinned prompt '$pinned' on both sides so the graders are what differ."
+            echo "prompt=$pinned" >> "$GITHUB_OUTPUT"
+            ;;
+          1)
+            candidate="$(basename "${existing[0]}" .yaml)"
+            echo "Candidate prompt: $candidate (from ${existing[0]})"
+            echo "prompt=$candidate" >> "$GITHUB_OUTPUT"
+            ;;
+          *)
+            echo "::error title=More than one prompt changed::${existing[*]}. A comparison can attribute a delta to one change at a time; split the pull request so each prompt revision is measured on its own."
+            exit 2
+            ;;
+          esac
+
       - name: Recover the pinned baseline's prompt
         id: pinned
         # The pointer names a run that does not exist here - the run log is
@@ -94,7 +140,7 @@ jobs:
         run: |
           set +e
           uv run regressor run \
-            --prompt "${{ steps.pinned.outputs.prompt }}" \
+            --prompt "${{ steps.candidate.outputs.prompt }}" \
             --no-judge \
             --budget-usd "$BUDGET_USD" \
             --emit-run-id .ci/candidate.id

@@ -42,10 +42,11 @@ jobs:
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       SPLIT: ${{ github.event.inputs.split || 'dev' }}
-      # A cold judged run over the dev split measured at about $0.09. Two runs
-      # plus headroom; the ceiling is per run and refuses to start at all on a
-      # model with no price, since a recorded cost may have a hole in it but a
-      # spend guarantee may not.
+      # A cold judged run over the dev split measured at about $0.09, and both
+      # sides really call the provider here - the candidate runs --no-cache on
+      # purpose - so a push costs about $0.18. The ceiling is per run, and
+      # refuses to start at all on a model with no price: a recorded cost may
+      # have a hole in it, a spend guarantee may not.
       BUDGET_USD: "0.30"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,11 +88,28 @@ jobs:
           bash .github/exit-triage.sh "$code" "baseline run"
 
       - name: Evaluate this commit
+        # The candidate is the *pinned* prompt, and unlike pr-smoke that is
+        # deliberate rather than an oversight. main is production, and
+        # production is whatever `data/baseline.json` pins: a prompt that has
+        # landed but has not been promoted is not in production yet, and
+        # measuring it here would report on something nobody is running.
+        # Proposed prompts get measured on the pull request, which is where
+        # pr-smoke resolves the candidate from the diff.
+        #
+        # So this job's question is not "did the prompt change" - it cannot
+        # have - but "does the pinned configuration still score what it scored
+        # when it was promoted". That makes it a drift monitor, and it is why
+        # the candidate runs with --no-cache: served from the baseline's cache
+        # it would replay the same stored answers and could only ever detect a
+        # change in the graders, never the provider moving underneath. Two
+        # independent draws of one configuration is exactly what the sigma *
+        # sqrt(2) threshold was derived for.
         run: |
           set +e
           uv run regressor run \
             --prompt "${{ steps.pinned.outputs.prompt }}" \
             --split "$SPLIT" \
+            --no-cache \
             --budget-usd "$BUDGET_USD" \
             --emit-run-id .ci/candidate.id
           code=$?
