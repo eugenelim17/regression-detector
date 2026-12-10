@@ -6,6 +6,7 @@ a summary it was not written for, and that measuring one thing does not erase
 the record of another.
 """
 
+import json
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,8 @@ from regressor.calibration import (
     annotator_section,
     append_human_label,
     collect_judged_summaries,
+    compare_noise_floor,
+    drift_payload,
     judge_section,
     load_human_labels,
     load_report,
@@ -533,3 +536,109 @@ async def test_noise_floor_repeats_are_marked_as_calibration(store: Store) -> No
 
     config = prompt_config()
     assert store.latest_complete_run(config.content_hash, config.model_snapshot) is None
+
+
+# --- noise-floor drift ------------------------------------------------------
+
+
+def floor_report(
+    *, mean: float, p5: float, p95: float, span: float, grader: str = "category_match"
+) -> dict[str, object]:
+    return {
+        "sections": {
+            SECTION_NOISE_FLOOR: {
+                "status": STATUS_MEASURED,
+                "graders": {grader: {"mean": mean, "p5": p5, "p95": p95, "span": span}},
+            }
+        }
+    }
+
+
+COMMITTED = floor_report(mean=0.86875, p5=0.85417, p95=0.875, span=0.02083)
+
+
+def test_a_fresh_floor_matching_the_committed_one_is_not_drift() -> None:
+    drift = compare_noise_floor(
+        COMMITTED,
+        per_grader={"category_match": [0.875, 0.8646, 0.8646, 0.8542]},
+        units={"category_match": "ratio"},
+    )[0]
+    assert drift.drifted is False
+    assert drift.mean_outside_band is False
+    assert drift.span_wider is False
+
+
+def test_a_mean_outside_the_committed_band_is_drift() -> None:
+    """The band is the committed measurement's own statement about where a
+    repeat should land, so a mean outside it is that record disagreeing with
+    today's provider in its own terms - no invented tolerance needed.
+    """
+    drift = compare_noise_floor(
+        COMMITTED,
+        per_grader={"category_match": [0.80, 0.81, 0.80]},
+        units={"category_match": "ratio"},
+    )[0]
+    assert drift.mean_outside_band is True
+    assert drift.drifted is True
+
+
+def test_a_wider_span_than_committed_is_drift_with_no_margin() -> None:
+    """A span is a minimum, not an estimate.
+
+    More repeats reach further into the tail - measured directly here when
+    three repeats reported half the span ten did - so a wider span is new
+    information about the floor every time.
+    """
+    drift = compare_noise_floor(
+        COMMITTED,
+        per_grader={"category_match": [0.90, 0.84, 0.87]},
+        units={"category_match": "ratio"},
+    )[0]
+    assert drift.span_wider is True
+    assert drift.mean_outside_band is False
+    assert drift.drifted is True
+
+
+def test_a_tighter_span_inside_the_band_is_not_drift() -> None:
+    drift = compare_noise_floor(
+        COMMITTED,
+        per_grader={"category_match": [0.87, 0.87, 0.8646]},
+        units={"category_match": "ratio"},
+    )[0]
+    assert drift.drifted is False
+
+
+def test_no_committed_floor_is_reported_rather_than_treated_as_agreement() -> None:
+    """Nothing to drift from is not the same as nothing has drifted."""
+    drift = compare_noise_floor(
+        {}, per_grader={"category_match": [0.87, 0.86]}, units={"category_match": "ratio"}
+    )[0]
+    assert drift.calibrated_mean is None
+    assert drift.drifted is False
+    assert drift.note is not None
+    assert "nothing to drift from" in drift.note
+
+
+def test_an_unmeasured_committed_section_is_not_read_for_values() -> None:
+    """An `unmeasured` section carries a reason, not a number."""
+    report = {"sections": {SECTION_NOISE_FLOOR: {"status": "unmeasured", "reason": "not run"}}}
+    drift = compare_noise_floor(report, per_grader={"category_match": [0.87, 0.86]}, units={})[0]
+    assert drift.calibrated_span is None
+    assert drift.note is not None
+
+
+def test_a_single_repeat_cannot_establish_a_fresh_floor() -> None:
+    """One repeat has no spread, so there is nothing to compare."""
+    assert compare_noise_floor(COMMITTED, per_grader={"category_match": [0.875]}, units={}) == ()
+
+
+def test_the_drift_payload_is_serialisable_and_names_the_verdict() -> None:
+    drifts = compare_noise_floor(
+        COMMITTED,
+        per_grader={"category_match": [0.80, 0.81, 0.80]},
+        units={"category_match": "ratio"},
+    )
+    payload = drift_payload(drifts)
+    assert payload["drifted"] is True
+    assert payload["graders"][0]["mean_outside_band"] is True
+    json.dumps(payload)

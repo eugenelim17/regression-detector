@@ -29,6 +29,7 @@ from regressor.runner import (
     classify_with_retry,
     estimate_run_cost_usd,
     input_hash,
+    is_provider_failure,
     is_retryable,
     run_eval,
     with_samples,
@@ -974,3 +975,110 @@ async def test_a_calibration_repeat_does_not_replay_judge_verdicts(store: Store)
     assert provider.judge_calls == 1
     assert summary.judge_cache_hits == 0
     assert store.aggregate_grader(summary.run_id, "summary_quality").mean_score == 3.0
+
+
+# --- provider failure vs. the model answering badly -------------------------
+#
+# The distinction decides whether CI reports a quality regression or an
+# infrastructure error, and the two call for nothing in common.
+
+
+def result_with(**overrides: object) -> ClassificationResult:
+    base = {
+        "email_id": "gold_0001",
+        "output": None,
+        "raw_text": "",
+        "parse_ok": False,
+        "latency_ms": 1.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "model_snapshot": MODEL,
+        "content_hash": "a" * 64,
+    }
+    return ClassificationResult.model_validate(base | overrides)
+
+
+def test_a_transport_error_is_the_provider_not_the_model() -> None:
+    """A 503, a timeout or a reset connection means the call never completed."""
+    for error_type, status in (
+        ("InternalServerError", 503),
+        ("APITimeoutError", None),
+        ("APIConnectionError", None),
+        ("RateLimitError", 429),
+        # Not retryable, and still not a quality signal: a rejected key fails
+        # every case at once and says nothing about the prompt.
+        ("AuthenticationError", 401),
+    ):
+        assert is_provider_failure(
+            result_with(error_type=error_type, status_code=status, error="boom")
+        ), error_type
+
+
+def test_a_response_that_arrived_and_did_not_conform_is_the_model() -> None:
+    """Schema failures are measurements of the feature under test.
+
+    Counting them as infrastructure would hide a prompt that cannot produce
+    valid JSON - which is exactly what `parse_valid` exists to track.
+    """
+    # No choices, a refusal, or a schema mismatch: `error` is set and
+    # `error_type` is not, because nothing was raised.
+    assert not is_provider_failure(result_with(error="provider returned no choices"))
+    assert not is_provider_failure(result_with(error="refusal: I cannot help"))
+    assert not is_provider_failure(
+        result_with(error="response did not match schema (finish_reason=length)")
+    )
+    # Pydantic validation is the one raised error that is about the response
+    # rather than the call.
+    assert not is_provider_failure(
+        result_with(error_type="ValidationError", error="2 validation errors")
+    )
+
+
+def test_an_unknown_exception_class_counts_as_the_provider() -> None:
+    """The denylist has to fail safe.
+
+    The SDK adds exception types over time. An allowlist that fell behind
+    would quietly reclassify an outage as a quality failure, which is the one
+    mistake this distinction exists to prevent.
+    """
+    assert is_provider_failure(result_with(error_type="SomeNewSdkErrorIn2027", error="who knows"))
+
+
+def test_a_successful_result_is_not_a_failure() -> None:
+    assert not is_provider_failure(
+        result_with(parse_ok=True, output=ClassificationOutput(category="billing", summary="s"))
+    )
+
+
+async def test_the_run_counts_provider_failures_separately(store: Store) -> None:
+    """Exhausted retries against a 503 are counted, not scored.
+
+    The rows are still written - a failed call is a recorded fact - but the
+    count is what lets the CLI exit with an infrastructure code instead of
+    reporting that quality collapsed.
+    """
+    provider = StubProvider(feature=[server_error(), server_error(), server_error()])
+    summary = await run_eval(
+        (golden("gold_0001"),),
+        prompt_config(),
+        store=store,
+        settings=RunnerConfig(judge=None, retry=RetryPolicy(max_attempts=3, jitter=False)),
+        client=provider.client,
+        sleep=no_sleep,
+    )
+    assert summary.provider_failures == 1
+    assert summary.status == STATUS_COMPLETE
+
+
+async def test_a_malformed_response_is_not_a_provider_failure(store: Store) -> None:
+    """It arrived. It is a data point about the model, and it is scored."""
+    provider = StubProvider(feature=[malformed()])
+    summary = await run_eval(
+        (golden("gold_0001"),),
+        prompt_config(),
+        store=store,
+        settings=RunnerConfig(judge=None),
+        client=provider.client,
+        sleep=no_sleep,
+    )
+    assert summary.provider_failures == 0

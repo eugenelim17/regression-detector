@@ -122,6 +122,10 @@ data/baseline.json     # the pinned production run id. Committed and reviewed;
 policy.json            # decision thresholds, committed so the gate changes
                        # only in a reviewed diff. Absent is also valid and
                        # means they track the latest measured noise floor
+.github/workflows/     # pr-smoke (tier 1 on a PR), main-eval (the judged
+                       # gate), nightly (variance and floor drift, disabled)
+.github/exit-triage.sh # maps a regressor exit code to the right kind of
+                       # build failure; carries the fail-open reasoning
 ```
 
 Supporting files: `.env.example` documents required secrets (real values live
@@ -625,9 +629,9 @@ interval-coverage test passed with the pairing deliberately broken, because its
 baseline was a constant and resampling a constant independently changes
 nothing. Both are fixed and both mutations now fail.
 
-**Not implemented yet**: Slack alerting, and a rendered run report. The gate
-decides and explains itself on the terminal or as JSON, but nothing posts that
-verdict anywhere.
+**Not implemented yet**: Slack alerting. The gate decides and explains itself
+on the terminal, as JSON, as a markdown pull request comment and as an
+uploaded HTML report, but nothing posts a verdict to Slack.
 
 Two known problems to solve before this runs in CI for real. **The pinned
 baseline is not reachable from a fresh checkout**: `data/baseline.json` is

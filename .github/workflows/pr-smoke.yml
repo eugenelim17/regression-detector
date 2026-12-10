@@ -1,0 +1,119 @@
+# Fast, deterministic gate on a pull request that touches the prompt or the
+# harness. Tier 1 only: no judge call, so no LLM grading, which is both most of
+# what a judged run costs and most of what it takes in wall clock. The target
+# is under two minutes, because a check nobody waits for is a check nobody
+# reads.
+#
+# This workflow reports and does not gate - `--no-gate` - and main-eval.yml is
+# where a BLOCK fails a build. A pull request gets the comment so the author can
+# see what their change did to the deterministic tier before merging; failing
+# the pull request on a tier-1-only comparison would gate on half the evidence.
+name: PR smoke
+
+on:
+  pull_request:
+    paths:
+      - "prompts/**"
+      - "src/**"
+
+concurrency:
+  group: pr-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  smoke:
+    name: tier-1 comparison
+    runs-on: ubuntu-24.04
+    # The target is two minutes. This is the hard stop, not the target: a
+    # rate-limited provider should fail the job rather than hold a runner.
+    timeout-minutes: 12
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Tier 1 over the 96 dev cases is about $0.02 a run. Two runs, with
+      # headroom for a retry, well under the point where a loop could hurt.
+      BUDGET_USD: "0.10"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The baseline's prompt has to be read at the commit it was promoted
+          # from, so the history has to be here.
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.4"
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Recover the pinned baseline's prompt
+        id: pinned
+        # The pointer names a run that does not exist here - the run log is
+        # per-machine and gitignored - so CI re-runs the pinned *configuration*
+        # instead. That configuration has to come from the commit it was
+        # promoted at, not from this pull request's tree: a pull request that
+        # edits the prompt in place would otherwise have its own version used
+        # as both sides and report that nothing changed.
+        #
+        # The `-dirty` suffix is stripped to get a checkout-able sha. If the
+        # prompt at that commit no longer hashes to what was promoted,
+        # `--from-baseline` refuses below rather than comparing against the
+        # wrong thing.
+        run: |
+          sha="$(python3 -c "import json;print(json.load(open('data/baseline.json'))['git_sha'].removesuffix('-dirty'))")"
+          prompt="$(python3 -c "import json;print(json.load(open('data/baseline.json'))['prompt_id'])")"
+          mkdir -p baseline-prompts
+          git show "$sha:prompts/$prompt.yaml" > "baseline-prompts/$prompt.yaml"
+          echo "prompt=$prompt" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Re-run the baseline configuration
+        run: |
+          set +e
+          uv run regressor run \
+            --from-baseline \
+            --prompts-dir baseline-prompts \
+            --no-judge \
+            --budget-usd "$BUDGET_USD" \
+            --emit-run-id .ci/baseline.id
+          code=$?
+          set -e
+          bash .github/exit-triage.sh "$code" "baseline run"
+
+      - name: Run the candidate
+        run: |
+          set +e
+          uv run regressor run \
+            --prompt "${{ steps.pinned.outputs.prompt }}" \
+            --no-judge \
+            --budget-usd "$BUDGET_USD" \
+            --emit-run-id .ci/candidate.id
+          code=$?
+          set -e
+          bash .github/exit-triage.sh "$code" "candidate run"
+
+      - name: Compare
+        run: |
+          uv run regressor compare "$(cat .ci/candidate.id)" \
+            --baseline-run "$(cat .ci/baseline.id)" \
+            --markdown .ci/comment.md \
+            --no-gate
+
+      - name: Comment on the pull request
+        run: |
+          # Edited in place rather than appended. Twenty comments across a
+          # branch's pushes is how a useful signal gets muted.
+          gh pr comment "${{ github.event.pull_request.number }}" \
+            --edit-last --body-file .ci/comment.md \
+            || gh pr comment "${{ github.event.pull_request.number }}" \
+               --body-file .ci/comment.md

@@ -59,11 +59,13 @@ from regressor.calibration import (
     STATUS_MEASURED,
     STATUS_UNMEASURED,
     CalibrationError,
+    FloorDrift,
     HumanLabel,
     JudgedSummary,
     annotator_section,
     append_human_label,
     collect_judged_summaries,
+    compare_noise_floor,
     default_report_path,
     human_labels_path,
     judge_section,
@@ -127,6 +129,7 @@ from regressor.policy import (
 )
 from regressor.pricing import PricingError
 from regressor.prompts import PromptError, load_prompt_by_id
+from regressor.render import html_diff, markdown_diff
 from regressor.runner import (
     DEFAULT_CONCURRENCY,
     STATUS_COMPLETE,
@@ -149,6 +152,33 @@ from regressor.store import (
 )
 
 console = Console()
+
+# --- exit codes -------------------------------------------------------------
+#
+# A build has to be able to tell three outcomes apart, and a single non-zero
+# code collapses them into one.
+#
+# `EXIT_REGRESSION` means the measurement succeeded and the answer was bad:
+# quality dropped past a threshold derived from the measured noise floor. That
+# is a finding, and the right response is to read the diff and fix the prompt.
+#
+# `EXIT_INFRASTRUCTURE` means the measurement itself did not happen. A 503, a
+# timeout, a rejected key or an exhausted budget leaves cases ungraded, and a
+# case with no response scores as a failure on every deterministic grader - so
+# an outage arrives looking like a total quality collapse, which is the most
+# alarming possible shape for a non-finding. Reported separately so CI can
+# retry or page someone instead of blaming the last commit, and so that a
+# provider's bad afternoon never gets recorded as a regression in this
+# project's own history.
+#
+# The two must not share a code even though both are "the build failed",
+# because the actions they call for have nothing in common.
+EXIT_OK = 0
+EXIT_REGRESSION = 1
+# 2 is argparse's own usage error and is left to it.
+EXIT_USAGE = 2
+EXIT_INFRASTRUCTURE = 3
+EXIT_INTERRUPTED = 130
 
 _END_SENTINEL = "END"
 
@@ -671,11 +701,46 @@ def _run(args: argparse.Namespace) -> int:
     # so that importing the CLI in a test never reaches for the filesystem.
     load_dotenv(override=False)
 
+    prompt_id = args.prompt
+    pointer = None
+    if args.from_baseline:
+        pointer = load_pointer(_baseline_path(args))
+        if pointer is None:
+            raise BaselineError(
+                f"--from-baseline needs a pinned baseline, and {_baseline_path(args)} does not "
+                f"exist. Promote a run with `regressor promote <run_id>` first"
+            )
+        prompt_id = pointer.prompt_id
+
     try:
-        config = load_prompt_by_id(args.prompt, args.prompts_dir)
+        config = load_prompt_by_id(prompt_id, args.prompts_dir)
     except PromptError as exc:
         console.print(f"[red]{exc}[/red]")
         return 1
+
+    if pointer is not None:
+        # The whole point of re-running from the pointer is that the fresh run
+        # stands in for the pinned one, and it can only do that if it is the
+        # same configuration. Without this check, editing prompts/ without
+        # re-promoting would silently compare a candidate against a different
+        # prompt while reporting it as the baseline - a regression measured
+        # against the wrong thing, which is worse than no measurement.
+        drift = []
+        if config.content_hash != pointer.prompt_hash:
+            drift.append(
+                f"prompt {prompt_id} now hashes to {config.content_hash[:12]}, but "
+                f"{pointer.prompt_hash[:12]} was promoted"
+            )
+        if config.model_snapshot != pointer.model_snapshot:
+            drift.append(
+                f"model is {config.model_snapshot}, but {pointer.model_snapshot} was promoted"
+            )
+        if drift:
+            raise BaselineError(
+                "the pinned baseline's configuration has changed since it was promoted: "
+                + "; ".join(drift)
+                + ". Re-promote deliberately, or compare against a recorded run instead"
+            )
 
     examples = _select_examples(args.data_dir, args.split, args.limit)
     if not examples:
@@ -726,7 +791,7 @@ def _run(args: argparse.Namespace) -> int:
         console.print("[yellow]--dry-run: nothing was called and nothing was recorded.[/yellow]")
         return 0
 
-    return _execute(config, examples, settings, db_path)
+    return _execute(config, examples, settings, db_path, args.emit_run_id)
 
 
 def _execute(
@@ -734,6 +799,7 @@ def _execute(
     examples: tuple[GoldenExample, ...],
     settings: RunnerConfig,
     db_path: Path | None,
+    emit_run_id: Path | None = None,
 ) -> int:
     """Run the eval and print what came out of it.
 
@@ -778,6 +844,23 @@ def _execute(
 
     console.print()
     console.print(f"[dim]run {summary.run_id} recorded as {summary.status}.[/dim]")
+    if emit_run_id is not None:
+        # Written to a file rather than left to be scraped off stdout: a
+        # workflow parsing a rendered line would break the first time the
+        # wording changed, and silently, by comparing against nothing.
+        emit_run_id.parent.mkdir(parents=True, exist_ok=True)
+        emit_run_id.write_text(f"{summary.run_id}\n", encoding="utf-8")
+
+    if summary.provider_failures:
+        console.print(
+            f"[bold red]{summary.provider_failures} of {summary.units_planned} call(s) never "
+            f"completed.[/bold red]\n"
+            f"[yellow]That is the provider, not the prompt: an outage fails every case at "
+            f"once and would be scored as a total quality collapse. Exiting "
+            f"{EXIT_INFRASTRUCTURE} so a build can tell this apart from a regression.[/yellow]"
+        )
+        return EXIT_INFRASTRUCTURE
+
     if summary.aborted_reason is not None:
         console.print(
             f"[bold red]Run aborted: {summary.aborted_reason}[/bold red]\n"
@@ -785,10 +868,10 @@ def _execute(
             f"were graded. The rows already produced are on disk, but a partial run is not "
             f"comparable to a full baseline.[/yellow]"
         )
-        return 1
+        return EXIT_INFRASTRUCTURE
 
     console.print("[bold green]Run complete.[/bold green]")
-    return 0
+    return EXIT_OK
 
 
 # --- calibrate --------------------------------------------------------------
@@ -1180,10 +1263,81 @@ def _calibrate_noise_floor(args: argparse.Namespace) -> int:
 
     _print_noise_table(payload, repeats=len(measurement.run_ids), spent=measurement.spent_usd)
 
+    if args.check_drift:
+        # Compared against the committed record and deliberately not written
+        # over it. A scheduled job that silently refreshed the floor would move
+        # every derived threshold without anyone reading a diff - the same
+        # ratchet automatic promotion would be.
+        drifts = compare_noise_floor(
+            load_report(_report_path(args)),
+            per_grader=measurement.per_grader,
+            units=measurement.units,
+        )
+        return _print_drift(drifts)
+
     report = write_section(_report_path(args), SECTION_NOISE_FLOOR, payload)
     console.print()
     _print_sections(report, SECTION_NOISE_FLOOR)
-    return 0
+    return EXIT_OK
+
+
+def _print_drift(drifts: Sequence[FloorDrift]) -> int:
+    """Report drift against the committed floor. Warns; never fails a build.
+
+    Drift means the thresholds are derived from a stale measurement, which is
+    a reason for a person to re-calibrate and commit it. It is not a quality
+    regression, and a nightly job that went red for it would train everyone to
+    ignore the nightly job.
+    """
+    console.rule("[bold]drift against the committed floor[/bold]")
+    table = Table(show_header=True, header_style="bold", title_justify="left")
+    table.add_column("grader")
+    table.add_column("committed mean", justify="right")
+    table.add_column("committed p5-p95", justify="right")
+    table.add_column("fresh mean", justify="right")
+    table.add_column("committed span", justify="right")
+    table.add_column("fresh span", justify="right")
+    table.add_column("")
+    for drift in drifts:
+        flags = []
+        if drift.mean_outside_band:
+            flags.append("[bold yellow]mean outside band[/bold yellow]")
+        if drift.span_wider:
+            flags.append("[yellow]span wider[/yellow]")
+        band = (
+            "-"
+            if drift.calibrated_p5 is None or drift.calibrated_p95 is None
+            else f"{drift.calibrated_p5:.4f} - {drift.calibrated_p95:.4f}"
+        )
+        table.add_row(
+            drift.grader,
+            _threshold(drift.calibrated_mean),
+            band,
+            f"{drift.fresh_mean:.5f}",
+            _threshold(drift.calibrated_span),
+            f"{drift.fresh_span:.5f}",
+            " ".join(flags),
+        )
+    console.print(table)
+    for drift in drifts:
+        if drift.note:
+            console.print(f"[yellow]{drift.grader}:[/yellow] [dim]{drift.note}[/dim]")
+
+    if any(drift.drifted for drift in drifts):
+        console.print(
+            "\n[bold yellow]The committed noise floor no longer describes this "
+            "provider.[/bold yellow]\n"
+            "[dim]Every threshold in policy.json is derived from it, so they are being "
+            "computed from a stale measurement. Re-run `regressor calibrate noise-floor` "
+            "without --check-drift and commit the result, deliberately. Nothing was "
+            "overwritten here.[/dim]"
+        )
+    else:
+        console.print(
+            "\n[green]The committed floor still describes this provider.[/green] "
+            "[dim]Nothing was overwritten.[/dim]"
+        )
+    return EXIT_OK
 
 
 def _stored_judge_sd(report: dict[str, Any]) -> float | None:
@@ -1807,25 +1961,38 @@ def _compare(args: argparse.Namespace) -> int:
     diffs = all_diffs[: args.flips]
     decision = decide(comparison, analysis, policy=policy)
 
+    # One document, four renderings. The terminal view, the JSON, the pull
+    # request comment and the uploaded HTML all read from this, so none of them
+    # can disagree with another about what happened - which they would within a
+    # release of each other if any of them recomputed a figure.
+    document: dict[str, Any] = {
+        "verdict": decision.verdict,
+        "reasons": [
+            {
+                "code": reason.code,
+                "verdict": reason.verdict,
+                "tier": reason.tier,
+                "message": reason.message,
+            }
+            for reason in decision.reasons
+        ],
+        "noise_floor_held": list(decision.clamped),
+        "policy": policy_payload(policy),
+        "comparison": comparison_payload(comparison, diffs),
+        "slices": None if analysis is None else slice_payload(analysis),
+    }
+    for target, render in (
+        (args.html, html_diff),
+        (args.markdown, markdown_diff),
+    ):
+        if target is not None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(render(document), encoding="utf-8")
+            console.print(f"[dim]wrote {target}[/dim]")
+
     if args.json:
-        payload: dict[str, Any] = {
-            "verdict": decision.verdict,
-            "reasons": [
-                {
-                    "code": reason.code,
-                    "verdict": reason.verdict,
-                    "tier": reason.tier,
-                    "message": reason.message,
-                }
-                for reason in decision.reasons
-            ],
-            "noise_floor_held": list(decision.clamped),
-            "policy": policy_payload(policy),
-            "comparison": comparison_payload(comparison, diffs),
-            "slices": None if analysis is None else slice_payload(analysis),
-        }
-        console.print_json(json.dumps(payload))
-        return 0 if args.no_gate else decision.exit_code
+        console.print_json(json.dumps(document))
+        return EXIT_OK if args.no_gate else decision.exit_code
 
     # The order is the order a reviewer reads in: the answer, then why, then
     # where. Statistics before the verdict would bury the one line that
@@ -2126,11 +2293,26 @@ def _add_dataset_commands(
 
 def _add_run_command(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     run_parser = subparsers.add_parser("run", help="evaluate a prompt over the golden dataset")
-    run_parser.add_argument(
+    source = run_parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--prompt",
-        required=True,
         help="prompt id to evaluate, i.e. the basename of a file in prompts/",
     )
+    source.add_argument(
+        "--from-baseline",
+        action="store_true",
+        help=(
+            "re-run the configuration the pinned baseline names, verifying that it still "
+            "hashes to what was promoted"
+        ),
+    )
+    run_parser.add_argument(
+        "--emit-run-id",
+        type=Path,
+        default=None,
+        help="write this run's id to a file, for a later `compare --baseline-run`",
+    )
+    _add_baseline_flag(run_parser)
     run_parser.add_argument(
         "--prompts-dir",
         type=Path,
@@ -2269,6 +2451,14 @@ def _add_calibrate_commands(
     noise_parser.add_argument(
         "--dry-run", action="store_true", help="print the plan and the estimate, then stop"
     )
+    noise_parser.add_argument(
+        "--check-drift",
+        action="store_true",
+        help=(
+            "compare the fresh floor against the committed one and report drift, without "
+            "overwriting it"
+        ),
+    )
     _add_db_flag(noise_parser)
     _add_report_flag(noise_parser)
 
@@ -2374,6 +2564,18 @@ def _add_compare_command(
         "--json",
         action="store_true",
         help="emit the whole diff as one JSON document instead of rendering it",
+    )
+    parser.add_argument(
+        "--markdown",
+        type=Path,
+        default=None,
+        help="also write the diff as markdown, for a pull request comment",
+    )
+    parser.add_argument(
+        "--html",
+        type=Path,
+        default=None,
+        help="also write the diff as a self-contained HTML page, for a build artifact",
     )
     _add_policy_flag(parser)
     _add_db_flag(parser)
@@ -2590,7 +2792,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted. Nothing was written.[/yellow]")
-        return 130
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":

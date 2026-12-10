@@ -84,6 +84,14 @@ _RETRYABLE_ERROR_TYPES = frozenset(
     }
 )
 
+# Exception types that mean the *model* answered badly rather than that the
+# call failed. Deliberately a denylist rather than an allowlist of provider
+# errors: the SDK adds exception classes over time, and an allowlist that fell
+# behind would quietly reclassify a provider outage as a quality failure - the
+# one mistake this distinction exists to prevent. Anything that raised and is
+# not pydantic validation is treated as the provider's.
+_MODEL_ERROR_TYPES = frozenset({"ValidationError"})
+
 STATUS_COMPLETE = "complete"
 STATUS_ABORTED = "aborted"
 STATUS_RUNNING = "running"
@@ -119,6 +127,29 @@ def is_retryable(result: ClassificationResult) -> bool:
     if result.status_code is not None:
         return result.status_code in _RETRYABLE_STATUS
     return result.error_type in _RETRYABLE_ERROR_TYPES
+
+
+def is_provider_failure(result: ClassificationResult) -> bool:
+    """Whether the call never completed, as opposed to answering badly.
+
+    The distinction decides whether a build reports a quality regression or an
+    infrastructure error, and getting it backwards is expensive in both
+    directions. A response that arrived and did not conform to the schema is a
+    measurement of the model and belongs in the score. A 503, a timeout, a
+    reset connection or a rejected key is a measurement of the provider's
+    availability: scoring those as failures makes every case fail at once,
+    which reads as a catastrophic regression and is nothing of the kind.
+
+    Not the same question as `is_retryable`. A 401 is not worth retrying and is
+    still not a quality signal.
+    """
+    if result.parse_ok:
+        return False
+    if result.error_type is None:
+        # A response arrived. It had no choices, was refused, or did not match
+        # the schema - all facts about the model under test.
+        return False
+    return result.error_type not in _MODEL_ERROR_TYPES
 
 
 def backoff_delay(policy: RetryPolicy, attempt: int, random_fraction: float) -> float:
@@ -299,6 +330,11 @@ class RunSummary:
     judge_failures: int
     tier2_skipped_for_budget: int
     spent_usd: float
+    # Units whose classification call never completed, after retries. Counted
+    # apart from everything else because it is the one failure mode that must
+    # not reach a verdict: an outage fails every case at once and would
+    # otherwise be reported as a total quality collapse.
+    provider_failures: int = 0
     aborted_reason: str | None = None
 
     @property
@@ -314,6 +350,7 @@ class _Counters:
     retries: int = 0
     judge_calls: int = 0
     judge_failures: int = 0
+    provider_failures: int = 0
     completed: int = 0
     skipped: int = 0
 
@@ -484,6 +521,8 @@ class _Executor:
             random_fraction=self.random_fraction,
         )
         self.counters.retries += retries
+        if is_provider_failure(result):
+            self.counters.provider_failures += 1
         actual = (
             call_cost_usd(result.model_snapshot, result.prompt_tokens, result.completion_tokens)
             or 0.0
@@ -720,6 +759,7 @@ async def run_eval(
         judge_failures=counters.judge_failures,
         tier2_skipped_for_budget=counters.tier2_skipped_for_budget,
         spent_usd=guard.spent_usd,
+        provider_failures=counters.provider_failures,
         aborted_reason=guard.aborted_reason,
     )
 

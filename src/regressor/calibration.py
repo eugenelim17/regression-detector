@@ -34,7 +34,7 @@ the section, would both read as a result.
 import hashlib
 import json
 import os
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime
@@ -817,3 +817,138 @@ def load_dataset_pair(
     primary_path: Path, secondary_path: Path
 ) -> tuple[tuple[GoldenExample, ...], tuple[GoldenExample, ...]]:
     return load_examples(primary_path), load_examples(secondary_path)
+
+
+# --- noise-floor drift ------------------------------------------------------
+#
+# The committed noise floor is what every threshold is derived from, so it
+# going stale is not a small problem: a floor measured months ago describes a
+# provider's behaviour months ago, and the gate would keep deriving its
+# thresholds from it while the real noise moved underneath. Nightly
+# re-measurement exists to notice that.
+#
+# What this deliberately does not do is overwrite the committed record. A
+# scheduled job that silently updated the floor would move every threshold
+# without anyone reading a diff, which is the same ratchet that automatic
+# promotion would be.
+
+
+@dataclass(frozen=True)
+class FloorDrift:
+    """How a freshly measured floor compares with the committed one."""
+
+    grader: str
+    unit: str
+    calibrated_mean: float | None
+    calibrated_span: float | None
+    calibrated_p5: float | None
+    calibrated_p95: float | None
+    fresh_mean: float
+    fresh_span: float
+    fresh_repeats: int
+    # Both tests are measured comparisons rather than invented tolerances.
+    mean_outside_band: bool
+    span_wider: bool
+    note: str | None = None
+
+    @property
+    def drifted(self) -> bool:
+        return self.mean_outside_band or self.span_wider
+
+
+def compare_noise_floor(
+    report: Mapping[str, Any],
+    *,
+    per_grader: Mapping[str, Sequence[float]],
+    units: Mapping[str, str],
+) -> tuple[FloorDrift, ...]:
+    """Measure a fresh floor against the committed one, per grader.
+
+    Two signals, both derived from what was already recorded rather than from a
+    tolerance somebody picked.
+
+    The fresh **mean** is compared against the committed 5th-95th percentile
+    band. That band is the committed measurement's own statement about where a
+    repeat should land, so a mean outside it is the recorded calibration
+    disagreeing with today's provider in its own terms.
+
+    The fresh **span** is flagged whenever it exceeds the committed span at
+    all, with no margin. A span is a minimum rather than an estimate: more
+    repeats reach further into the tail, which this project measured directly
+    when three repeats reported half the span ten did. A wider span is
+    therefore new information about the floor every time, and the committed
+    value was already the smaller of the two possible errors.
+    """
+    section = report.get("sections", {}).get(SECTION_NOISE_FLOOR)
+    calibrated: Mapping[str, Any] = {}
+    if isinstance(section, Mapping) and section.get("status") == STATUS_MEASURED:
+        graders = section.get("graders")
+        if isinstance(graders, Mapping):
+            calibrated = graders
+
+    drifts: list[FloorDrift] = []
+    for grader, values in sorted(per_grader.items()):
+        if len(values) < MIN_REPEATS:
+            continue
+        fresh = summarise_repeats(values)
+        stored = calibrated.get(grader)
+        stored = stored if isinstance(stored, Mapping) else {}
+
+        def number(key: str, source: Mapping[str, Any] = stored) -> float | None:
+            value = source.get(key)
+            return float(value) if isinstance(value, int | float) else None
+
+        p5, p95 = number("p5"), number("p95")
+        stored_span = number("span")
+        note: str | None = None
+        if not stored:
+            note = (
+                f"no committed floor for {grader}, so there is nothing to drift from - "
+                f"run `regressor calibrate noise-floor` and commit the result"
+            )
+        drifts.append(
+            FloorDrift(
+                grader=grader,
+                unit=units.get(grader, "ratio"),
+                calibrated_mean=number("mean"),
+                calibrated_span=stored_span,
+                calibrated_p5=p5,
+                calibrated_p95=p95,
+                fresh_mean=fresh.mean,
+                fresh_span=fresh.maximum - fresh.minimum,
+                fresh_repeats=len(values),
+                mean_outside_band=(
+                    p5 is not None and p95 is not None and not p5 <= fresh.mean <= p95
+                ),
+                span_wider=(
+                    stored_span is not None and (fresh.maximum - fresh.minimum) > stored_span
+                ),
+                note=note,
+            )
+        )
+    return tuple(drifts)
+
+
+def drift_payload(drifts: Sequence[FloorDrift]) -> dict[str, Any]:
+    return {
+        "checked_at": utc_now_iso(),
+        "drifted": any(drift.drifted for drift in drifts),
+        "graders": [
+            {
+                "grader": drift.grader,
+                "unit": drift.unit,
+                "calibrated_mean": drift.calibrated_mean,
+                "calibrated_span": drift.calibrated_span,
+                "calibrated_p5": drift.calibrated_p5,
+                "calibrated_p95": drift.calibrated_p95,
+                "fresh_mean": drift.fresh_mean,
+                "fresh_span": drift.fresh_span,
+                "fresh_repeats": drift.fresh_repeats,
+                "mean_outside_band": drift.mean_outside_band,
+                "span_wider": drift.span_wider,
+                "drifted": drift.drifted,
+                "note": drift.note,
+            }
+            for drift in drifts
+        ],
+    }

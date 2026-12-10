@@ -1,0 +1,134 @@
+# Variance tracking: the same unchanged configuration, five times, plus a fresh
+# noise floor checked against the committed one.
+#
+# This is the workflow that answers "is the instrument still the instrument".
+# Every threshold in policy.json is derived from the noise floor in
+# reports/calibration.json, so that measurement going stale moves the gate
+# without anyone touching it - a floor measured against one month's provider
+# behaviour describing the next month's. Re-measuring nightly is how that gets
+# noticed.
+#
+# DISABLED ON PURPOSE. The `schedule` trigger below is commented out, so this
+# runs only when started by hand. It is the most expensive workflow here - five
+# judged samples over the dev split plus ten noise-floor repeats - and a
+# schedule that nobody switched on deliberately is a standing charge nobody
+# agreed to. Uncomment the two schedule lines to enable it.
+name: nightly variance
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: "Samples per case, for variance tracking"
+        required: false
+        default: "5"
+      noise_repeats:
+        description: "Repeats for the fresh noise floor"
+        required: false
+        default: "10"
+  # schedule:
+  #   - cron: "17 7 * * *"
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  variance:
+    name: sampled variance and floor drift
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      SAMPLES: ${{ github.event.inputs.samples || '5' }}
+      NOISE_REPEATS: ${{ github.event.inputs.noise_repeats || '10' }}
+      # Five judged samples over 96 dev cases is roughly five times a $0.09
+      # run, and the ten-repeat floor measured at $0.91. Separate ceilings
+      # because they are separate measurements and one overrunning should not
+      # silently starve the other.
+      SAMPLED_BUDGET_USD: "0.80"
+      FLOOR_BUDGET_USD: "1.50"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.4"
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Sampled run for variance
+        run: |
+          # --no-cache is not optional here. The response cache is keyed on the
+          # sample index, so a warm cache would serve each sample its own
+          # stored answer and every repeat would come back identical -
+          # reporting zero run-to-run variance, which is the one number a
+          # sampled run exists to measure.
+          set +e
+          uv run regressor run \
+            --from-baseline \
+            --samples "$SAMPLES" \
+            --no-cache \
+            --budget-usd "$SAMPLED_BUDGET_USD" \
+            --emit-run-id .ci/sampled.id \
+            | tee .ci/sampled.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          bash .github/exit-triage.sh "$code" "sampled run"
+
+      - name: Re-measure the noise floor and check it against the committed one
+        run: |
+          # --check-drift compares and reports; it does not write the section.
+          # A scheduled job that silently refreshed the committed floor would
+          # move every derived threshold with no diff for anyone to read, which
+          # is the same ratchet automatic baseline promotion would be.
+          prompt="$(python3 -c "import json;print(json.load(open('data/baseline.json'))['prompt_id'])")"
+          set +e
+          uv run regressor calibrate noise-floor \
+            --prompt "$prompt" \
+            --runs "$NOISE_REPEATS" \
+            --budget-usd "$FLOOR_BUDGET_USD" \
+            --check-drift \
+            | tee .ci/drift.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          bash .github/exit-triage.sh "$code" "noise floor"
+
+      - name: Warn if the floor has drifted
+        run: |
+          # Drift warns and never fails. It means the thresholds are being
+          # derived from a stale measurement, which is a reason for a person to
+          # re-calibrate deliberately - not a quality regression. A nightly job
+          # that went red for it would train everyone to ignore the nightly
+          # job, and then nobody would notice the next real drift either.
+          {
+            echo "## Nightly variance"
+            echo
+            echo '```'
+            tail -40 .ci/drift.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q "no longer describes this provider" .ci/drift.txt; then
+            echo "::warning title=Noise floor has drifted::The committed noise floor no longer describes this provider, so every threshold in policy.json is derived from a stale measurement. Re-run \`regressor calibrate noise-floor\` without --check-drift and commit the result."
+          fi
+
+      - name: Upload the run log and the measurements
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-${{ github.run_id }}
+          path: |
+            .regressor/runs.db
+            .ci/sampled.txt
+            .ci/drift.txt
+          if-no-files-found: error
+          retention-days: 14

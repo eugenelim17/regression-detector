@@ -13,7 +13,7 @@ import pytest
 
 from regressor.baseline import load_pointer
 from regressor.calibration import load_human_labels
-from regressor.cli import _select_examples, main
+from regressor.cli import EXIT_INFRASTRUCTURE, EXIT_REGRESSION, _select_examples, main
 from regressor.dataset import (
     DATASET_FILENAME,
     SECONDARY_FILENAME,
@@ -24,7 +24,7 @@ from regressor.judge import JudgeConfig
 from regressor.runner import RunnerConfig, run_eval
 from regressor.store import KIND_CALIBRATION, ResultRow, RunRecord, open_store, utc_now_iso
 from tests.factories import MODEL, UNPRICED_MODEL, golden, prompt_config
-from tests.stubs import StubProvider, classification, verdict
+from tests.stubs import StubProvider, classification, server_error, verdict
 
 
 def empty_dataset(tmp_path: Path) -> Path:
@@ -114,17 +114,54 @@ def test_dataset_group_without_a_subcommand_is_a_usage_error(
 # runner's seam; nothing here makes a live call.
 
 
-def prompt_file(tmp_path: Path, prompt_id: str = "t_cli", snapshot: str = MODEL) -> Path:
+def prompt_file(
+    tmp_path: Path,
+    prompt_id: str = "t_cli",
+    snapshot: str = MODEL,
+    system: str = "Classify the email and summarise it.",
+) -> Path:
     directory = tmp_path / "prompts"
     directory.mkdir(parents=True, exist_ok=True)
     (directory / f"{prompt_id}.yaml").write_text(
         f"prompt_id: {prompt_id}\n"
         f"model_snapshot: {snapshot}\n"
         "temperature: 0.0\n"
-        'system_prompt: "Classify the email and summarise it."\n',
+        f'system_prompt: "{system}"\n',
         encoding="utf-8",
     )
     return directory
+
+
+def from_baseline_argv(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "--data-dir",
+        str(tmp_path / "data"),
+        "run",
+        "--from-baseline",
+        "--prompts-dir",
+        str(tmp_path / "prompts"),
+        "--db",
+        str(tmp_path / "runs.db"),
+        "--baseline",
+        str(tmp_path / "baseline.json"),
+        *extra,
+    ]
+
+
+def promote_argv(tmp_path: Path, run_id: str) -> list[str]:
+    return [
+        "--data-dir",
+        str(tmp_path / "data"),
+        "promote",
+        run_id,
+        "--db",
+        str(tmp_path / "runs.db"),
+        "--baseline",
+        str(tmp_path / "baseline.json"),
+        "--by",
+        "tester",
+        "--yes",
+    ]
 
 
 def dataset_with(tmp_path: Path, *examples: GoldenExample) -> Path:
@@ -252,9 +289,16 @@ def test_a_full_run_reports_both_tiers_separately_and_records_rows(
         assert store.aggregate_grader(runs[0].run_id, "summary_quality").n == 1
 
 
-def test_a_budget_abort_exits_nonzero_and_says_the_run_is_partial(
+def test_a_budget_abort_exits_as_infrastructure_not_as_a_regression(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A partial run is a measurement that did not happen.
+
+    It graded a subset, so its aggregates describe a different evaluation -
+    which is not the same thing as quality having dropped. Sharing an exit code
+    with a real regression would tell CI to blame the last commit for running
+    out of money.
+    """
     prompt_file(tmp_path)
     dataset_with(
         tmp_path,
@@ -269,7 +313,8 @@ def test_a_budget_abort_exits_nonzero_and_says_the_run_is_partial(
     code = main(run_argv(tmp_path, "--no-judge", "--concurrency", "1", "--budget-usd", "0.00005"))
 
     out = capsys.readouterr().out
-    assert code == 1
+    assert code == EXIT_INFRASTRUCTURE
+    assert code != EXIT_REGRESSION
     assert "Run aborted" in out
     assert "not comparable to a full baseline" in out
 
@@ -1120,6 +1165,161 @@ def test_compare_no_flips_omits_the_case_section(
     out = capsys.readouterr().out
     assert "4. changed cases" not in out
     assert "2. per-tier statistics" in out
+
+
+# --- CI plumbing ------------------------------------------------------------
+
+
+def test_a_provider_outage_exits_as_infrastructure_not_as_a_regression(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The distinction CI depends on.
+
+    A call that never completes leaves the case unanswered, and an unanswered
+    case fails every deterministic grader - so an outage arrives looking like a
+    total quality collapse. Sharing an exit code with a real regression would
+    send someone to read a diff that explains nothing, and would record a
+    provider's bad afternoon as a quality event in this project's history.
+    """
+    prompt_file(tmp_path)
+    dataset_with(tmp_path, golden("gold_0001"))
+    provider = StubProvider(feature=[server_error(), server_error(), server_error()])
+    monkeypatch.setattr("regressor.runner.get_client", lambda: provider.client)
+
+    code = main(run_argv(tmp_path, "--no-judge"))
+
+    out = capsys.readouterr().out
+    assert code == EXIT_INFRASTRUCTURE
+    assert code != EXIT_REGRESSION
+    assert "never completed" in out
+    assert "the provider, not the prompt" in out
+
+
+def test_emit_run_id_writes_the_id_for_a_later_comparison(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Written to a file rather than scraped off stdout.
+
+    A workflow parsing a rendered line would break the first time the wording
+    changed, and silently - by comparing against nothing.
+    """
+    prompt_file(tmp_path)
+    dataset_with(tmp_path, golden("gold_0001"))
+    provider = StubProvider(feature=[classification()])
+    monkeypatch.setattr("regressor.runner.get_client", lambda: provider.client)
+    target = tmp_path / "ids" / "candidate.id"
+
+    code = main(run_argv(tmp_path, "--no-judge", "--emit-run-id", str(target)))
+    capsys.readouterr()
+
+    assert code == 0
+    recorded = target.read_text(encoding="utf-8").strip()
+    with open_store(tmp_path / "runs.db") as store:
+        assert store.fetch_run(recorded) is not None
+
+
+def test_from_baseline_runs_the_pinned_configuration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CI cannot use the pinned run id, so it re-runs the pinned config.
+
+    The run log is per-machine and gitignored while the pointer is committed,
+    so on a fresh checkout the pinned id names nothing. What survives is the
+    configuration, and the pointer records enough identity to verify a re-run
+    is really it.
+    """
+    prompt_file(tmp_path)
+    dataset_with(tmp_path, golden("gold_0001"))
+    provider = StubProvider(feature=[classification(), classification()])
+    monkeypatch.setattr("regressor.runner.get_client", lambda: provider.client)
+
+    assert main(run_argv(tmp_path, "--no-judge")) == 0
+    with open_store(tmp_path / "runs.db") as store:
+        pinned = store.list_runs()[0].run_id
+    assert main(promote_argv(tmp_path, pinned)) == 0
+    capsys.readouterr()
+
+    code = main(from_baseline_argv(tmp_path, "--no-judge", "--no-cache"))
+    capsys.readouterr()
+
+    assert code == 0
+    with open_store(tmp_path / "runs.db") as store:
+        runs = store.list_runs()
+        # Order is not asserted. `list_runs` sorts by started_at and breaks a
+        # same-second tie on the random run-id suffix, so indexing into it
+        # would make this test a coin flip rather than a check.
+        assert {run.run_id for run in runs} > {pinned}
+        assert len(runs) == 2
+        # Same configuration, different run: that is what makes the re-run
+        # usable as the baseline side of a comparison.
+        assert {run.prompt_hash for run in runs} == {runs[0].prompt_hash}
+
+
+def test_from_baseline_refuses_when_the_pinned_prompt_has_changed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise CI compares a candidate against a different prompt.
+
+    Editing prompts/ without re-promoting leaves the pointer naming one
+    configuration and the tree holding another, and the result would be
+    reported as a regression measured against the baseline - which it is not.
+    A regression measured against the wrong thing is worse than no measurement.
+    """
+    prompt_file(tmp_path)
+    dataset_with(tmp_path, golden("gold_0001"))
+    provider = StubProvider(feature=[classification()])
+    monkeypatch.setattr("regressor.runner.get_client", lambda: provider.client)
+
+    assert main(run_argv(tmp_path, "--no-judge")) == 0
+    with open_store(tmp_path / "runs.db") as store:
+        pinned = store.list_runs()[0].run_id
+    assert main(promote_argv(tmp_path, pinned)) == 0
+    capsys.readouterr()
+
+    prompt_file(tmp_path, system="Classify the email, but differently now.")
+    code = main(from_baseline_argv(tmp_path, "--no-judge"))
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "has changed since it was promoted" in out
+
+
+def test_from_baseline_needs_something_pinned(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prompt_file(tmp_path)
+    dataset_with(tmp_path, golden("gold_0001"))
+    code = main(from_baseline_argv(tmp_path, "--no-judge"))
+    assert code == 1
+    assert "needs a pinned baseline" in capsys.readouterr().out
+
+
+def test_compare_writes_markdown_and_html_when_asked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The two renderings CI leaves behind: a PR comment and an artifact."""
+    dataset_with(tmp_path, golden("gold_0001", expected="billing"))
+    write_floor(tmp_path)
+    two_runs_in(tmp_path / "runs.db")
+
+    code = main(
+        compare_argv(
+            tmp_path,
+            "--markdown",
+            str(tmp_path / "out" / "comment.md"),
+            "--html",
+            str(tmp_path / "out" / "report.html"),
+        )
+    )
+    capsys.readouterr()
+    assert code == 0
+
+    comment = (tmp_path / "out" / "comment.md").read_text(encoding="utf-8")
+    page = (tmp_path / "out" / "report.html").read_text(encoding="utf-8")
+    assert comment.startswith("<!-- regressor-comparison -->")
+    assert "category_match" in comment
+    assert page.startswith("<!doctype html>")
+    assert "https://" not in page
 
 
 def test_add_count_authors_several_cases_in_one_sitting(

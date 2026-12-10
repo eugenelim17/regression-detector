@@ -1,0 +1,137 @@
+# The real gate. Every push to main re-measures the pinned baseline, evaluates
+# what just landed, and fails if quality dropped past a threshold derived from
+# the measured noise floor.
+#
+# ON "FULL DATASET": this runs the 96-case dev split, not all 120 cases. The
+# other 24 are the locked holdout, and per CLAUDE.md its only job is to tell a
+# real prompt improvement from a score that rose because the dev cases have been
+# read too many times - which it can only answer while it stays unread. A gate
+# that spent it on every push to main would burn that budget continuously and
+# leave the project with no way to answer the question it exists for. The
+# holdout is available deliberately through the workflow_dispatch input below,
+# which is the only way it should ever be touched.
+name: main eval
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      split:
+        description: "Which cases to evaluate. Choosing holdout spends a budget that does not refill."
+        required: false
+        default: dev
+        type: choice
+        options: [dev, holdout, all]
+
+concurrency:
+  group: main-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    name: judged comparison against the baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      SPLIT: ${{ github.event.inputs.split || 'dev' }}
+      # A cold judged run over the dev split measured at about $0.09. Two runs
+      # plus headroom; the ceiling is per run and refuses to start at all on a
+      # model with no price, since a recorded cost may have a hole in it but a
+      # spend guarantee may not.
+      BUDGET_USD: "0.30"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.4"
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Recover the pinned baseline's prompt
+        id: pinned
+        run: |
+          sha="$(python3 -c "import json;print(json.load(open('data/baseline.json'))['git_sha'].removesuffix('-dirty'))")"
+          prompt="$(python3 -c "import json;print(json.load(open('data/baseline.json'))['prompt_id'])")"
+          mkdir -p baseline-prompts
+          git show "$sha:prompts/$prompt.yaml" > "baseline-prompts/$prompt.yaml"
+          echo "prompt=$prompt" >> "$GITHUB_OUTPUT"
+
+      - name: Re-run the baseline configuration
+        run: |
+          set +e
+          uv run regressor run \
+            --from-baseline \
+            --prompts-dir baseline-prompts \
+            --split "$SPLIT" \
+            --budget-usd "$BUDGET_USD" \
+            --emit-run-id .ci/baseline.id
+          code=$?
+          set -e
+          bash .github/exit-triage.sh "$code" "baseline run"
+
+      - name: Evaluate this commit
+        run: |
+          set +e
+          uv run regressor run \
+            --prompt "${{ steps.pinned.outputs.prompt }}" \
+            --split "$SPLIT" \
+            --budget-usd "$BUDGET_USD" \
+            --emit-run-id .ci/candidate.id
+          code=$?
+          set -e
+          bash .github/exit-triage.sh "$code" "candidate run"
+
+      - name: Compare and gate
+        id: compare
+        run: |
+          # No --no-gate: this is the step a BLOCK is supposed to fail.
+          set +e
+          uv run regressor compare "$(cat .ci/candidate.id)" \
+            --baseline-run "$(cat .ci/baseline.id)" \
+            --split "$SPLIT" \
+            --html .ci/report.html \
+            --markdown .ci/report.md \
+            | tee .ci/compare.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "## Regression gate"
+            echo
+            cat .ci/report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+          bash .github/exit-triage.sh "$code" "comparison"
+
+      - name: Upload the run log and the report
+        # `always()` on purpose. The artifacts are most useful on the run that
+        # failed, and a gate that discarded its own evidence when it tripped
+        # would be unarguable-with.
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-${{ github.sha }}
+          # The SQLite log holds every per-example row, which is the source of
+          # truth the aggregates are recomputed from; the HTML is the rendering.
+          path: |
+            .regressor/runs.db
+            .ci/report.html
+            .ci/report.md
+            .ci/compare.txt
+          if-no-files-found: error
+          retention-days: 30
