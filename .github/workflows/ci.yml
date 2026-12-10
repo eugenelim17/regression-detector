@@ -1,3 +1,10 @@
+# Actions are pinned to commit SHAs and the runner to a dated image, for the
+# reason CLAUDE.md pins model snapshots: a floating `@v4` or `ubuntu-latest` is
+# an alias the provider repoints without a commit here, and this project exists
+# to attribute a score change to a specific change. Environment drift is
+# indistinguishable from a real regression in the report. The trailing comment
+# on each `uses:` names the version the SHA belongs to, since a bare SHA is
+# unreadable; the SHA is what is enforced.
 name: CI
 
 on:
@@ -12,12 +19,12 @@ concurrency:
 jobs:
   check:
     name: lint / types / tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.4"
           enable-cache: true
@@ -43,9 +50,9 @@ jobs:
 
   docker:
     name: docker build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build image
         run: docker build -t regressor:ci .
       - name: Smoke run

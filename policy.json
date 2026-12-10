@@ -1,0 +1,29 @@
+{
+  "_note": "warn_drop and block_drop are read from this file. measured_noise_floor is recorded for review only - it is re-read from reports/calibration.json at decision time, so a re-measured floor takes effect immediately and a drop at or inside it can never BLOCK however this file is edited.",
+  "alpha": 0.05,
+  "require_significance_to_block": true,
+  "schema_version": 1,
+  "slice_max_verdict": "WARN",
+  "tier1": {
+    "block_drop": 0.02083333333333337,
+    "measured_noise_floor": 0.02083333333333337,
+    "source": "derived from the measured noise floor: max(observed span, z*sd*sqrt(2)) = 0.02083",
+    "unit": "pass-rate proportion",
+    "warn_drop": 0.02083333333333337
+  },
+  "tier2": {
+    "block_drop": 0.12195121951219434,
+    "measured_noise_floor": 0.12195121951219434,
+    "source": "derived from the measured noise floor: max(observed span, z*sd*sqrt(2)) = 0.12195",
+    "unit": "rubric points",
+    "warn_drop": 0.12195121951219434
+  },
+  "warn_on_caveats": [
+    "rubric_changed",
+    "judge_changed",
+    "judge_absent",
+    "two_variables_changed",
+    "dataset_changed",
+    "not_an_eval_run"
+  ]
+}

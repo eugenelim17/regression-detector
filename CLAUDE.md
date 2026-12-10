@@ -119,14 +119,18 @@ reports/               # generated run reports (gitignored), except
 data/calibration/      # human_labels.jsonl: human 1-5 scores for the judge
 data/baseline.json     # the pinned production run id. Committed and reviewed;
                        # moved only by `regressor promote`, never automatically
-policy.json            # decision thresholds. Optional: absent means they track
-                       # the latest measured noise floor
+policy.json            # decision thresholds, committed so the gate changes
+                       # only in a reviewed diff. Absent is also valid and
+                       # means they track the latest measured noise floor
 ```
 
 Supporting files: `.env.example` documents required secrets (real values live
 in a gitignored `.env`); `.githooks/pre-commit` blocks commits containing
 credential-shaped strings; `Dockerfile` builds the pinned, non-root run
-environment.
+environment. CI pins its actions to commit SHAs and its runner to a dated
+image rather than `ubuntu-latest`, for the same reason model snapshots are
+pinned: a floating alias is repointed by the provider without a commit here,
+and environment drift is indistinguishable from a real regression.
 
 ## Toolchain
 
