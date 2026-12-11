@@ -617,3 +617,13 @@ so `run --from-baseline` re-runs it and refuses when the prompt no longer hashes
 to what was promoted — without which, editing a prompt and forgetting to
 re-promote would have CI reporting a regression measured against a different
 prompt, which is worse than no measurement.
+
+---
+
+## License
+
+MIT, in [LICENSE](LICENSE). It covers this repository's contents, the golden
+dataset included: the 120 emails are original prose written for this project,
+not rows from the corpus the situations were drawn from. That corpus is not
+redistributed here and carries its own terms — see the provenance note under
+[the golden dataset](#the-golden-dataset).
