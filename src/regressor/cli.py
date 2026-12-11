@@ -981,8 +981,14 @@ def _report_path(args: argparse.Namespace) -> Path:
     return args.report if args.report is not None else default_report_path()
 
 
-def _print_sections(report: dict[str, Any], highlight: str) -> None:
-    table = Table(title="reports/calibration.json", title_justify="left", header_style="bold")
+def _print_sections(report: dict[str, Any], highlight: str, path: Path) -> None:
+    """Summarise the calibration record, named by the file actually written.
+
+    The title was hardcoded to the default path, so `--report somewhere/else`
+    printed the name of a file it had not touched - and the thing it named is the
+    committed record every threshold in the project derives from.
+    """
+    table = Table(title=str(path), title_justify="left", header_style="bold")
     table.add_column("section")
     table.add_column("status")
     table.add_column("measured")
@@ -1121,9 +1127,10 @@ def _calibrate_judge(args: argparse.Namespace) -> int:
         if payload.get(key):
             console.print(f"[yellow]{len(payload[key])} {message}; excluded.[/yellow]")
 
-    report = write_section(_report_path(args), SECTION_JUDGE, payload)
+    report_path = _report_path(args)
+    report = write_section(report_path, SECTION_JUDGE, payload)
     console.print()
-    _print_sections(report, SECTION_JUDGE)
+    _print_sections(report, SECTION_JUDGE, report_path)
     return 0
 
 
@@ -1151,9 +1158,10 @@ def _calibrate_annotators(args: argparse.Namespace) -> int:
             "accurate than the ground truth is reproducible.[/dim]"
         )
 
-    report = write_section(_report_path(args), SECTION_ANNOTATORS, payload)
+    report_path = _report_path(args)
+    report = write_section(report_path, SECTION_ANNOTATORS, payload)
     console.print()
-    _print_sections(report, SECTION_ANNOTATORS)
+    _print_sections(report, SECTION_ANNOTATORS, report_path)
     return 0
 
 
@@ -1305,9 +1313,10 @@ def _calibrate_noise_floor(args: argparse.Namespace) -> int:
         )
         return _print_drift(drifts)
 
-    report = write_section(_report_path(args), SECTION_NOISE_FLOOR, payload)
+    report_path = _report_path(args)
+    report = write_section(report_path, SECTION_NOISE_FLOOR, payload)
     console.print()
-    _print_sections(report, SECTION_NOISE_FLOOR)
+    _print_sections(report, SECTION_NOISE_FLOOR, report_path)
     return EXIT_OK
 
 
@@ -1467,7 +1476,7 @@ def _calibrate_mde(args: argparse.Namespace) -> int:
     console.print(f"\n[dim]{payload['note']}[/dim]")
     written = write_section(report_path, SECTION_MDE, payload)
     console.print()
-    _print_sections(written, SECTION_MDE)
+    _print_sections(written, SECTION_MDE, report_path)
     return 0
 
 
@@ -2969,6 +2978,11 @@ def _print_status() -> None:
     )
 
 
+def _target_file(args: argparse.Namespace) -> Path:
+    """The file a sitting appends to, named so a stopped sitting says where its work went."""
+    return secondary_path(args.data_dir) if args.secondary else dataset_path(args.data_dir)
+
+
 def _add_repeatedly(args: argparse.Namespace) -> int:
     """Author `--count` cases in one sitting.
 
@@ -2980,28 +2994,50 @@ def _add_repeatedly(args: argparse.Namespace) -> int:
     already entered. A declined preview ends the sitting rather than skipping to
     the next case: it usually means the annotator wants to stop, and anyone who
     only wanted to discard one case can simply run the command again.
+
+    Stopping is handled here rather than at the top level, because only this loop
+    knows how much of the sitting survived. The generic handler used to answer an
+    interrupt with "Nothing was written", which is true of the case in progress
+    and false of every case already appended - the most alarming possible way to
+    be wrong at the moment somebody stops a long sitting.
+
+    EOFError is caught beside KeyboardInterrupt because Ctrl-D is the other way
+    a person leaves a prompt, and `_ask_multiline` already treats it as an
+    ordinary terminator. Uncaught, it ended a sitting with a rich traceback -
+    which looks like the tool losing the work rather than keeping it.
     """
     count = max(1, args.count)
     written = 0
+    interrupted = False
     for position in range(1, count + 1):
         if count > 1:
             console.print(f"\n[dim]case {position} of {count} this sitting[/dim]")
-        code = (
-            _add_secondary(args.data_dir, args.annotator)
-            if args.secondary
-            else _add_primary(args.data_dir, args.annotator)
-        )
+        try:
+            code = (
+                _add_secondary(args.data_dir, args.annotator)
+                if args.secondary
+                else _add_primary(args.data_dir, args.annotator)
+            )
+        except (KeyboardInterrupt, EOFError):
+            interrupted = True
+            break
         if code != 0:
             break
         written += 1
 
-    if count > 1:
-        console.print(f"\n[bold]Wrote {written} of {count} requested.[/bold]")
+    if interrupted:
+        console.print("\n[yellow]Interrupted. The case in progress was discarded.[/yellow]")
+    if count > 1 or interrupted:
+        console.print(f"[bold]Wrote {written} of {count} requested.[/bold]")
+        if written:
+            console.print(f"[dim]They are in {_target_file(args)}.[/dim]")
         if args.secondary and written:
             console.print(
                 "[dim]Next: regressor calibrate annotators - measures how often the two "
                 "annotators agree, which is the ceiling on every tier-1 number.[/dim]"
             )
+    if interrupted:
+        return EXIT_INTERRUPTED
     return 0 if written else 1
 
 
@@ -3077,8 +3113,14 @@ def main(argv: list[str] | None = None) -> int:
         # argument. Only unexpected failures are left to raise.
         console.print(f"[red]{exc}[/red]")
         return 1
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Interrupted. Nothing was written.[/yellow]")
+    except (KeyboardInterrupt, EOFError):
+        # Deliberately makes no claim about what was written. It is not true of
+        # every command: a sitting appends each case as it is confirmed and a run
+        # commits its rows as they are produced, both so that stopping half way
+        # keeps what was already paid for. A handler this far from the work
+        # cannot know what survived, and guessing wrong in the reassuring
+        # direction is how somebody re-enters an hour of labelling.
+        console.print("\n[yellow]Interrupted.[/yellow]")
         return EXIT_INTERRUPTED
 
 

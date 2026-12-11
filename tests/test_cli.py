@@ -21,6 +21,7 @@ from regressor.baseline import load_pointer
 from regressor.calibration import load_human_labels
 from regressor.cli import (
     EXIT_INFRASTRUCTURE,
+    EXIT_INTERRUPTED,
     EXIT_REGRESSION,
     EXIT_USAGE,
     _select_examples,
@@ -1395,6 +1396,104 @@ def test_add_count_keeps_what_was_entered_when_stopped_early(
     assert code == 0
     assert "Wrote 1 of 2 requested" in capsys.readouterr().out
     assert len(load_examples(data_dir / SECONDARY_FILENAME)) == 1
+
+
+def test_add_count_says_what_an_interrupted_sitting_wrote(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl-C must not answer an hour of labelling with "Nothing was written".
+
+    Each case is appended as it is confirmed, so that claim is false of every
+    case already on disk - and false in the one direction that makes somebody
+    re-enter work they had already finished. A sitting that is stopped has to say
+    how much of it survived, and where it went.
+    """
+    data_dir = dataset_with(
+        tmp_path,
+        golden("gold_0001", expected="billing"),
+        golden("gold_0002", body="A different problem.", expected="technical"),
+    )
+    (data_dir / SECONDARY_FILENAME).write_text("", encoding="utf-8")
+
+    # One complete case, then Ctrl-C at the next prompt the sitting reaches.
+    queue = ["gold_0001", "billing", "billing", "", "medium", "", "", "second"]
+
+    def ask(*_args: object, **_kwargs: object) -> str:
+        if not queue:
+            raise KeyboardInterrupt
+        return queue.pop(0)
+
+    monkeypatch.setattr("regressor.cli.Prompt.ask", staticmethod(ask))
+    monkeypatch.setattr("regressor.cli.Confirm.ask", staticmethod(lambda *_a, **_k: True))
+
+    code = main(["--data-dir", str(data_dir), "dataset", "add", "--secondary", "--count", "5"])
+
+    out = capsys.readouterr().out
+    assert code == EXIT_INTERRUPTED
+    assert "Nothing was written" not in out
+    assert "Wrote 1 of 5 requested" in out
+    # Rich wraps long paths mid-token, so compare without whitespace.
+    assert SECONDARY_FILENAME in "".join(out.split())
+    assert len(load_examples(data_dir / SECONDARY_FILENAME)) == 1
+
+
+def test_add_count_survives_ctrl_d_without_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl-D is the other way out of a prompt, and it raises EOFError, not Ctrl-C's.
+
+    Uncaught it ended the sitting with a rich traceback, which reads as the tool
+    having lost the work rather than having kept every confirmed case.
+    """
+    data_dir = dataset_with(
+        tmp_path,
+        golden("gold_0001", expected="billing"),
+        golden("gold_0002", body="A different problem.", expected="technical"),
+    )
+    (data_dir / SECONDARY_FILENAME).write_text("", encoding="utf-8")
+
+    queue = ["gold_0001", "billing", "billing", "", "medium", "", "", "second"]
+
+    def ask(*_args: object, **_kwargs: object) -> str:
+        if not queue:
+            raise EOFError
+        return queue.pop(0)
+
+    monkeypatch.setattr("regressor.cli.Prompt.ask", staticmethod(ask))
+    monkeypatch.setattr("regressor.cli.Confirm.ask", staticmethod(lambda *_a, **_k: True))
+
+    code = main(["--data-dir", str(data_dir), "dataset", "add", "--secondary", "--count", "3"])
+
+    out = capsys.readouterr().out
+    assert code == EXIT_INTERRUPTED
+    assert "Traceback" not in out
+    assert "Wrote 1 of 3 requested" in out
+    assert len(load_examples(data_dir / SECONDARY_FILENAME)) == 1
+
+
+def test_calibrate_names_the_report_file_it_actually_wrote(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The summary table used to be titled with the default path unconditionally.
+
+    So `--report somewhere/else` printed the name of a file it had not touched,
+    and the file it named is the committed record every threshold in this project
+    derives from - the one thing a reader must not be told was just rewritten.
+    """
+    data_dir = dataset_with(tmp_path, golden("gold_0001", expected="billing"))
+    (data_dir / SECONDARY_FILENAME).write_text("", encoding="utf-8")
+    elsewhere = tmp_path / "scratch" / "calibration.json"
+
+    code = main(
+        ["--data-dir", str(data_dir), "calibrate", "annotators", "--report", str(elsewhere)]
+    )
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 0
+    assert str(elsewhere) in out
+    assert "reports/calibration.json" not in out
+    assert elsewhere.exists()
+    assert not (tmp_path / "reports").exists()
 
 
 def test_calibrate_judge_reports_an_interval_beside_the_coefficient(

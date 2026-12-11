@@ -1039,3 +1039,36 @@ which is a stronger claim than either makes alone.
 **The interval still straddles 0.60**, so this does not settle whether agreement
 clears the conventional bar; it moves the ceiling on tier 1 and names where the
 ground truth is softest.
+
+The sitting also exposed three defects in how the tooling reports itself, all
+fixed, and all of the same kind: output that described something other than what
+happened.
+
+**A stopped sitting claimed it had lost the work.** `--count N` appends each case
+as it is confirmed, but Ctrl-C reached the top-level handler, which printed
+"Interrupted. Nothing was written." - true of the case in progress and false of
+the N-1 already on disk, which is the most alarming possible way to be wrong at
+the moment somebody stops an hour of labelling. Stopping is now handled inside
+the sitting loop, because only that loop knows how much survived: it reports
+"Wrote M of N requested", names the file they went to, and exits 130. The
+top-level handler now makes no claim about what was written at all, which is the
+honest position from that distance - `run` commits its rows as they are produced
+for the same reason a sitting appends as it confirms, so a blanket "nothing was
+written" was wrong there too.
+
+**Ctrl-D ended a sitting with a traceback.** It raises EOFError rather than
+KeyboardInterrupt, and nothing caught it, so the other ordinary way out of a
+prompt - the one `_ask_multiline` already accepts as a terminator - crashed in
+the flow a second annotator spends an hour in. Both handlers now catch the pair.
+Found by running a real sitting rather than by reading the code: the unit test
+written first used KeyboardInterrupt, and passed.
+
+**`_print_sections` was titled with the default path unconditionally**, so
+`calibrate ... --report somewhere/else` printed `reports/calibration.json` - the
+name of the committed record every threshold in this project derives from, which
+is the one file a reader must not be falsely told was just rewritten. The title
+is now the path actually written.
+
+Each fix has a test that was checked against the old implementation by reverting
+it: the first fails on the false message, the second on an uncaught EOFError, the
+third on the wrong filename.
