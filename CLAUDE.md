@@ -503,7 +503,8 @@ measured; writing lets the instrument modify what it is measuring.
 Session 5 human portion complete: all four instruments are measured, and the
 numbers are in the README. The judge agrees with a human labeller at a
 quadratic-weighted kappa of 0.573 over 41 blind labels, the second annotator at
-0.672 over 30 cases, the tier-1 noise floor spans 2.1 points over ten judged
+0.672 over 30 cases - since superseded by 0.739 over 51, recorded at the end of
+this document - the tier-1 noise floor spans 2.1 points over ten judged
 repeats and the tier-2 floor 0.12, and the MDEs are 13.2 points and 0.314
 rubric points.
 
@@ -517,8 +518,10 @@ by shrinking the chance baseline. A rubric edit resets the tier-2 baseline and
 invalidates all 41 labels, so it is not a free response to a number. Revisit
 the rubric when the matrix shows a consistent sign, not when the coefficient
 looks low. And the annotator figure is not a sample: `add --secondary` offers
-ids in order, so the overlap is the contiguous block gold_0002-gold_0031 with
-no `account` cases in it, and that category's ground truth is still unverified.
+ids in order, so the overlap was the contiguous block gold_0002-gold_0031 with
+no `account` cases in it, and that category's ground truth was unverified. The
+account gap has since been closed deliberately rather than by chance; the note
+at the end of this document says what that did and did not buy.
 
 A calibration target must be an eval run, and `_resolve_run` enforces that
 alongside `Store.latest_complete_run`. Judging the noise floor is what exposed
@@ -1003,5 +1006,36 @@ carry a reference summary, so a summary-quality regression inside a slice
 cannot be detected here at all.
 
 The one calibration still missing is a human-human baseline on summary
-quality: the 0.672 above is category agreement, so it is unknown whether 0.573
-sits below human parity or at it.
+quality: the annotator kappa is category agreement, so it is unknown whether
+0.573 sits below human parity or at it.
+
+The `account` annotation gap is closed. The second annotator labelled the 21
+dev-split `account` cases - every account case outside the holdout - which took
+the overlap from 30 to 51 and the unweighted kappa from 0.672 to **0.739**, 95%
+interval [0.589, 0.879]. `docs/secondary-annotation-rules.md` is what was handed
+to them, and it is worth keeping for the next sitting: the three files holding
+the first annotator's answers are named as off limits, and so are the six
+holdout `account` ids, which the id prompt accepts without warning and prints
+the email for immediately.
+
+Three things about that measurement must not be rounded off when it is quoted.
+
+**The 51 cases are two purposive blocks, not a random sample**, so the figure
+describes them rather than the dataset, and it is not comparable to the 0.672 it
+replaced - selecting cases by category changes the marginals the chance
+correction is computed from. The simulated ceiling makes the size of that effect
+concrete: had the second annotator agreed on all 21, kappa would have read 0.850
+with the whole interval above 0.60, a rise bought entirely by the selection
+rather than by any new evidence about label quality.
+
+**The disagreement has a direction, and that is the actual finding.** Of nine
+disagreements, four are cases the primary called `account` and the second called
+`technical`, with none reversed. One-directional disagreement is the shape of an
+unclear rule boundary rather than of noise - and it is the same
+account/technical seam `v4_auth_is_technical` broke eight cases on. Two
+independent lines of evidence now point at one boundary in the label definition,
+which is a stronger claim than either makes alone.
+
+**The interval still straddles 0.60**, so this does not settle whether agreement
+clears the conventional bar; it moves the ceiling on tier 1 and names where the
+ground truth is softest.

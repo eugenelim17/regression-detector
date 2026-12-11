@@ -26,7 +26,7 @@ can draw a conclusion from and nobody can defend.
 | instrument | value | 95% CI | n |
 |---|---|---|---|
 | Judge vs. human | κ = 0.573 quadratic-weighted | [0.326, 0.784] | 41 labels |
-| Annotator vs. annotator | κ = 0.672 unweighted | [0.394, 0.893] | 30 cases |
+| Annotator vs. annotator | κ = 0.739 unweighted | [0.589, 0.879] | 51 cases |
 | Tier-1 noise floor | 2.08pp span, sd 0.73pp | — | 10 repeats |
 | Tier-2 noise floor | 0.122 points, sd 0.038 | — | 10 repeats |
 | Tier-1 MDE | 13.21pp (12.7 cases) | — | 96 cases |
@@ -95,12 +95,27 @@ real pairs it is lower:
 paired cases. A summary-quality regression confined to one cohort cannot be
 detected here.
 
-**Agreement was measured on a contiguous block, not a sample.** The second
-annotator labelled `gold_0002`–`gold_0031` in order, and that range contains no
-`account` cases, so that category's ground truth is unverified. The κ = 0.672
-figure is category agreement; there is no human-human baseline for summary
-quality, so it is unknown whether the judge's 0.573 sits below human parity or
-at it.
+**Agreement was measured on two purposive blocks, not a random sample.** The
+second annotator labelled `gold_0002`–`gold_0031` in order, then the 21
+dev-split `account` cases, none of which fell in that range. Neither block is a
+random draw, so κ = 0.739 describes those 51 cases rather than the dataset as a
+whole, and it is not comparable to the κ = 0.672 the first block produced on its
+own — adding cases selected by category changes the marginals the chance
+correction is computed from.
+
+The disagreement is not spread evenly, which is the more useful finding. Of the
+nine disagreements, **four are cases the first annotator called `account` and the
+second called `technical`, with none in the reverse direction.** A one-directional
+disagreement is the shape of an unclear rule boundary rather than of noise, and
+it is the same account/technical seam that `v4_auth_is_technical` broke eight
+cases on below. The 95% interval still straddles 0.60, so 51 cases cannot settle
+whether agreement clears the conventional bar.
+
+The figure is category agreement only. There is no human-human baseline for
+summary quality, so it is unknown whether the judge's 0.573 sits below human
+parity or at it. The six `account` cases in the holdout are deliberately still
+unlabelled by the second annotator, since a second reading spends the holdout
+exactly as a first one does.
 
 ### The statistics are validated against known ground truth
 
