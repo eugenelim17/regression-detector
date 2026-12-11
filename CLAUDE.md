@@ -1171,3 +1171,92 @@ inputs. And `_print_sections` now prints the report path relative to the working
 directory when it sits inside it: naming the real file made the common case an
 absolute path long enough to wrap, which is harder to read than the hardcoded
 title it replaced.
+
+The locked holdout has been spent, deliberately and once, on 2026-12-11. Three
+runs over the 24 cases for $0.065 total: `v1_baseline` twice with `--no-cache`
+for two independent draws, and `v1_baseline_gpt41mini` once, because the
+irreversible act is reading the cases rather than measuring a configuration on
+them - once they are read, a second config over the same cases costs nothing
+that has not already been spent.
+
+**The pinned configuration scores 70.8% on the holdout against 86.5% on dev**,
+17 of 24, and both independent draws returned the identical 17. So the 15.6-point
+gap is not run-to-run noise; the measurement is stable and all the uncertainty is
+in which 24 cases the id hash drew. Tier 2 came back at 4.778 on all three runs
+over the 9 holdout cases that carry a reference summary, which is what nine
+judged cases are worth: they could not separate three configurations.
+
+**The gap is not statistically established, and that was predicted before
+spending.** Fisher two-sided on 83/96 against 17/24 gives p = 0.1209. At n = 24
+six one-directional flips is still the significance floor - a quarter of the
+split - and `mde_mcnemar` returns no detectable effect at 80% power at every
+discordant rate tried, the assumed 0.219 and the measured 0.135 and 0.010 alike.
+The holdout produced the largest finding it could and still could not clear the
+bar. That is the honest epitaph: **24 cases could never have confirmed a prompt
+improvement**, so the resource was mis-sized for its stated job from the moment
+it was drawn, and the arithmetic saying so is a more useful result than a
+confirmation would have been.
+
+**Composition does not explain the gap; checking it made the gap larger.** The
+holdout is 42% `difficulty: hard` against dev's 23% - the split was stratified by
+category and never by difficulty, and the id hash handed it 10 of the 32 hard
+cases where 6.4 were expected, a plausible draw at hypergeometric P(X >= 10) =
+0.058 rather than a designed property. But direct standardisation - dev's own
+within-stratum rates applied to the holdout's mix - predicts 87.8%, slightly
+*above* dev's actual 86.5%, so the mix-adjusted gap is -17.0 points, wider than
+the crude -15.6. The holdout should have been easier than it was. The same holds
+on the other axis: `acceptable_categories` is widened on 42% of holdout cases
+against 23% of dev, and widening can only make a case easier to pass.
+
+**What the gap localises to is the stratum that should be most reliable.** Easy
+cases: dev 51/53 = 96%, holdout 8/11 = 73%, raw p = 0.0322 - but three strata
+were tested, so the figure to quote is the Benjamini-Hochberg **q = 0.0965**, and
+no stratum is a discovery at alpha = 0.05. Suggestive, not established. Quoting
+the 0.0322 after testing three hypotheses is the exact move `slices.py` exists to
+prevent, and it applies to analysis typed at a prompt as much as to the module.
+
+The mechanism is therefore **not** dev-set familiarity. `v1_baseline` was
+authored before any eval ran and was never tuned on dev, so there is no
+re-reading for the holdout to expose. What is left is that the two splits are not
+exchangeable in a way the `difficulty` annotation fails to capture - an
+annotation that is single-annotator, never validated, and already known to select
+the same 32 rows as the `ambiguous` slice by construction. "Easy" does less work
+than its name implies.
+
+**The migration looks better on unseen cases than on dev**, and still proves
+nothing. `v1_baseline_gpt41mini` scores 20/24 = 83.3% against the pinned config's
+70.8%, b = 2 newly broken and c = 5 newly fixed for +12.50 points, against
++1.04 points on dev. Seven discordant pairs clears the floor of six, but split
+2/5 rather than one-directionally, so the exact test gives p = 0.4531.
+
+Two consequences, and they are not the same size.
+
+**Nothing about the gate changes.** Every number that does work here is a
+difference between two runs over the same cases - the noise floor, both MDEs, the
+sigma*sqrt(2) band, every PASS, WARN and BLOCK ever issued - and a level bias
+cancels exactly in a paired comparison. No verdict was wrong and no threshold
+moves. A non-dev run also gets its own `dataset_hash`, so none of these three
+runs can be selected as a baseline for the 96-case gate or join its trend series.
+
+**Every absolute claim is now suspect.** 86.5% is a dev-split number, and the one
+time it was measured off-split it came back 70.8% twice. The true figure cannot
+be narrowed past "somewhere between 51% and 85%" on this dataset. Where a
+pass rate stands alone as the quality of the feature, it needs "on the dev split"
+attached. The README has not been updated for this.
+
+Two decisions recorded so they are not quietly reversed. **The holdout is not
+folded into the dev set** to improve the composite figure - that would be
+choosing a dataset by its score, the same family of mistake as re-running until a
+baseline reads 87.5%, which is what `promote` exists to prevent. And **the 17
+points are not chased**: re-stratifying the split or authoring enough cases to
+settle it is weeks of human labelling for a number that changes no decision the
+gate makes. It is recorded as a limitation and left there. The binding constraint
+on this project is the size of the dataset, and this is the third independent
+demonstration of it after the six-flip floor and the 13.2-point MDE.
+
+The run ids are run_20261211T212150Z_706c29 and run_20261211T212202Z_feba15 for
+the two pinned draws and run_20261211T212214Z_3cef1f for the migration. They live
+in `.regressor/runs.db`, which is gitignored and per-machine, so these numbers
+and not those rows are the durable record. **The holdout is retired. There is no
+second spend, and nothing in this repository should be measured on those 24
+cases again.**
