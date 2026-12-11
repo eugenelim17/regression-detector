@@ -70,12 +70,14 @@ from regressor.baseline import (
     resolve_baseline,
 )
 from regressor.calibration import (
+    RATERS_PER_KAPPA,
     REPORT_RELPATH,
     SCORE_CATEGORIES,
     SECTION_ANNOTATORS,
     SECTION_JUDGE,
     SECTION_MDE,
     SECTION_NOISE_FLOOR,
+    SECTION_SUMMARY_ANNOTATORS,
     SECTIONS,
     STATUS_MEASURED,
     STATUS_UNMEASURED,
@@ -91,6 +93,7 @@ from regressor.calibration import (
     default_report_path,
     human_labels_path,
     judge_section,
+    labellers_in,
     load_dataset_pair,
     load_human_labels,
     load_report,
@@ -99,6 +102,7 @@ from regressor.calibration import (
     noise_floor_section,
     panel_payload,
     pending_for_labelling,
+    summary_annotator_section,
     write_section,
 )
 from regressor.calibration import (
@@ -987,8 +991,17 @@ def _print_sections(report: dict[str, Any], highlight: str, path: Path) -> None:
     The title was hardcoded to the default path, so `--report somewhere/else`
     printed the name of a file it had not touched - and the thing it named is the
     committed record every threshold in the project derives from.
+
+    Shown relative to the working directory where it sits inside it, which is
+    the ordinary case and the form a reader can paste: an absolute path is long
+    enough to wrap, and a wrapped path is harder to read than the one the
+    hardcoded title used to print.
     """
-    table = Table(title=str(path), title_justify="left", header_style="bold")
+    try:
+        shown = path.relative_to(Path.cwd())
+    except ValueError:
+        shown = path
+    table = Table(title=str(shown), title_justify="left", header_style="bold")
     table.add_column("section")
     table.add_column("status")
     table.add_column("measured")
@@ -1077,6 +1090,29 @@ def _print_kappa(
     console.print(matrix)
 
 
+def _resolve_labeller(labels: Sequence[HumanLabel], requested: str | None) -> str | None:
+    """Whose labels the judge is being compared against.
+
+    Refused rather than guessed when the file holds more than one person and no
+    `--labeller` was given. Pooling two labellers would enter a double-labelled
+    summary twice and weight it against whichever ones happen to be scored by
+    both - and quietly, since the coefficient would still look like a
+    coefficient. One labeller on file needs no flag: there is nothing to choose.
+    """
+    present = labellers_in(labels)
+    if requested is not None:
+        if present and requested not in present:
+            raise CalibrationError(f"no labels from {requested!r}. On file: {', '.join(present)}")
+        return requested
+    if len(present) <= 1:
+        return present[0] if present else None
+    raise CalibrationError(
+        f"{len(present)} labellers have scored summaries ({', '.join(present)}), so this "
+        f"has to say whose agreement with the judge it is measuring. Pass --labeller, and "
+        f"see `regressor calibrate summaries` for how the two humans compare with each other"
+    )
+
+
 def _calibrate_judge(args: argparse.Namespace) -> int:
     with open_store(args.db) as store:
         record = _resolve_run(store, args.run, judged=True)
@@ -1088,6 +1124,7 @@ def _calibrate_judge(args: argparse.Namespace) -> int:
             run_id=record.run_id,
             judge_snapshot=record.judge_snapshot,
             rubric_hash=record.rubric_hash,
+            labeller=_resolve_labeller(labels, args.labeller),
         )
 
     console.rule("[bold]judge calibration[/bold]")
@@ -1131,6 +1168,53 @@ def _calibrate_judge(args: argparse.Namespace) -> int:
     report = write_section(report_path, SECTION_JUDGE, payload)
     console.print()
     _print_sections(report, SECTION_JUDGE, report_path)
+    return 0
+
+
+def _calibrate_summaries(args: argparse.Namespace) -> int:
+    """Human-human agreement on summary quality - the judge coefficient's scale.
+
+    Needs no store and no provider: the labels carry the summary text they were
+    written against, so this is arithmetic over one file.
+    """
+    labels = load_human_labels(human_labels_path(args.calibration_dir))
+    pair: tuple[str, str] | None = None
+    if args.labellers is not None:
+        names = [part.strip() for part in args.labellers.split(",") if part.strip()]
+        if len(names) != RATERS_PER_KAPPA:
+            raise CalibrationError("--labellers takes exactly two ids, comma separated")
+        pair = (names[0], names[1])
+    payload = summary_annotator_section(labels, labellers=pair)
+
+    console.rule("[bold]human-human summary calibration[/bold]")
+    if payload["status"] == STATUS_UNMEASURED:
+        console.print(f"[yellow]Unmeasured: {payload['reason']}.[/yellow]")
+        if payload.get("consequence"):
+            console.print(f"[dim]{payload['consequence']}[/dim]")
+        console.print(f"\n{payload['next_step']}")
+    else:
+        first, second = payload["labellers"]
+        _print_kappa(
+            payload["agreement"],
+            title=f"{first} vs {second}, {payload['overlap']} summary(ies) both scored",
+            labels=[str(score) for score in SCORE_CATEGORIES],
+            rows=f"{first}'s score",
+            columns=f"{second}'s score",
+        )
+        console.print(
+            "[dim]This is the scale the judge coefficient is read against: a judge below "
+            "this is the weak link, a judge at it is scoring an irreducibly fuzzy task.[/dim]"
+        )
+    if payload.get("pairs_under_different_rubrics"):
+        console.print(
+            f"[yellow]{len(payload['pairs_under_different_rubrics'])} summary(ies) were "
+            f"scored under different rubrics by the two labellers; excluded.[/yellow]"
+        )
+
+    report_path = _report_path(args)
+    report = write_section(report_path, SECTION_SUMMARY_ANNOTATORS, payload)
+    console.print()
+    _print_sections(report, SECTION_SUMMARY_ANNOTATORS, report_path)
     return 0
 
 
@@ -1597,20 +1681,33 @@ def _label(args: argparse.Namespace) -> int:
         judged = collect_judged_summaries(store, record.run_id)
 
     existing = load_human_labels(labels_path)
-    pending = pending_for_labelling(judged, existing)
+
+    # Who is labelling is asked first because pending is per person: a second
+    # labeller scoring the same summaries is the whole point of the human-human
+    # baseline, and asking afterwards would mean telling them there was nothing
+    # to do before finding out they are not the person who did it.
+    console.rule(f"[bold]labelling summaries from {record.run_id}[/bold]")
+    labeller = _ask_nonempty("labeller_id", default=args.labeller)
+    pending = pending_for_labelling(judged, existing, labeller)
     if args.limit is not None:
         pending = pending[: args.limit]
 
-    console.rule(f"[bold]labelling summaries from {record.run_id}[/bold]")
+    mine = sum(1 for label in existing if label.labeller_id == labeller)
     console.print(
-        f"[dim]{len(judged)} judged summary(ies) in this run, {len(existing)} already "
-        f"labelled, {len(pending)} to go. The judge's score is hidden on purpose.[/dim]"
+        f"[dim]{len(judged)} judged summary(ies) in this run, {mine} already labelled by "
+        f"{labeller}, {len(pending)} to go. The judge's score is hidden on purpose, and so "
+        f"is every other labeller's.[/dim]"
     )
+    others = [name for name in labellers_in(existing) if name != labeller]
+    if others:
+        console.print(
+            f"[dim]{len(existing) - mine} label(s) from {', '.join(others)} are in the file "
+            f"and are not shown: an anchored second opinion measures nothing.[/dim]"
+        )
     if not pending:
-        console.print("[green]Every judged summary in this run already has a label.[/green]")
+        console.print(f"[green]{labeller} has already labelled every judged summary here.[/green]")
         return 0
 
-    labeller = _ask_nonempty("labeller_id", default=args.labeller)
     console.print(_rubric_reminder())
 
     written = _label_loop(
@@ -1628,9 +1725,15 @@ def _label(args: argparse.Namespace) -> int:
     )
     if written:
         console.print(
-            "[dim]Next: regressor calibrate judge - compares these against the judge's "
-            "scores for the same summaries.[/dim]"
+            f"[dim]Next: regressor calibrate judge --labeller {labeller} - compares these "
+            f"against the judge's scores for the same summaries.[/dim]"
         )
+        if len(labellers_in(load_human_labels(labels_path))) > 1:
+            console.print(
+                "[dim]Two labellers are now on file, so regressor calibrate summaries can "
+                "measure human-human agreement - the scale the judge figure is read "
+                "against.[/dim]"
+            )
     return 0
 
 
@@ -2631,9 +2734,31 @@ def _add_calibrate_commands(
         default=None,
         help="run to calibrate against (default: the latest completed judged run)",
     )
+    judge_parser.add_argument(
+        "--labeller",
+        default=None,
+        help=(
+            "whose labels to compare the judge against. Required once more than one person "
+            "has scored summaries: pooling two would weight the double-labelled ones"
+        ),
+    )
     _add_db_flag(judge_parser)
     _add_calibration_dir_flag(judge_parser)
     _add_report_flag(judge_parser)
+
+    summaries_parser = calibrate_sub.add_parser(
+        "summaries", help="agreement between two people scoring the same summaries"
+    )
+    summaries_parser.add_argument(
+        "--labellers",
+        default=None,
+        help=(
+            "the two ids to compare, comma separated. Optional while exactly two people "
+            "have scored summaries; required once there are more"
+        ),
+    )
+    _add_calibration_dir_flag(summaries_parser)
+    _add_report_flag(summaries_parser)
 
     annotators_parser = calibrate_sub.add_parser(
         "annotators", help="agreement between the primary and secondary annotator"
@@ -3055,11 +3180,15 @@ def _dispatch_calibrate(args: argparse.Namespace) -> int:
         return _calibrate_judge(args)
     if args.calibrate_command == "annotators":
         return _calibrate_annotators(args)
+    if args.calibrate_command == "summaries":
+        return _calibrate_summaries(args)
     if args.calibrate_command == "noise-floor":
         return _calibrate_noise_floor(args)
     if args.calibrate_command == "mde":
         return _calibrate_mde(args)
-    console.print("[red]Pick a calibration: judge, annotators, noise-floor or mde.[/red]")
+    console.print(
+        "[red]Pick a calibration: judge, summaries, annotators, noise-floor or mde.[/red]"
+    )
     return 2
 
 

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-11T14:29:46+00:00",
+  "generated_at": "2026-12-11T17:48:56+00:00",
   "missing_sections": [],
   "schema_version": 1,
   "sections": {
@@ -140,10 +140,11 @@
       "judge_lower": 5,
       "judge_snapshot": "gpt-4o-2024-08-06",
       "judged_in_run": 41,
+      "labeller_id": "eugene",
       "labels_under_a_different_rubric": [],
       "matched": 41,
       "mean_judge_minus_human": -0.024390243902439025,
-      "measured_at": "2026-12-09T16:30:36+00:00",
+      "measured_at": "2026-12-11T15:24:09+00:00",
       "note": "a consistent sign in mean_judge_minus_human is a rubric problem - the judge reads the scale differently from the labeller - while a symmetric scatter is noise. The two have different fixes and the coefficient alone cannot tell them apart, which is why the confusion matrix is recorded.",
       "rubric_hash": "9f1414d2916609cd97f1ce3d540d536b1815bb57d69604e1065e64f078b77cd8",
       "run_id": "run_20261111T024128Z_a443e4",
@@ -275,6 +276,91 @@
         "run_20261209T160402Z_7bc3cb"
       ],
       "status": "measured"
+    },
+    "summary_annotators": {
+      "agreement": {
+        "categories": [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5"
+        ],
+        "confusion": [
+          [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            1,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            2,
+            13,
+            0
+          ],
+          [
+            0,
+            0,
+            1,
+            5,
+            18
+          ]
+        ],
+        "expected_disagreement": 0.050267697798929215,
+        "interpretation": "substantial",
+        "interpretation_scale": "Landis & Koch (1977) convention, not a decision threshold",
+        "kappa": 0.636094674556213,
+        "kappa_ci": {
+          "confidence": 0.95,
+          "decision_point": 0.6,
+          "high": 0.8484288354898337,
+          "low": 0.37923576063446296,
+          "n": 41,
+          "note": null,
+          "resamples": 2000,
+          "spans_decision_point": true,
+          "undefined_resample_fraction": 0.0
+        },
+        "n": 41,
+        "observed_disagreement": 0.018292682926829267,
+        "raw_agreement": 0.7804878048780488,
+        "undefined_reason": null,
+        "weighting": "quadratic",
+        "within_one_point": 0.975609756097561
+      },
+      "labellers": [
+        "eugene",
+        "sam"
+      ],
+      "labellers_present": [
+        "eugene",
+        "sam"
+      ],
+      "labels": 82,
+      "labels_by_first": 41,
+      "labels_by_second": 41,
+      "measured_at": "2026-12-11T17:48:56+00:00",
+      "overlap": 41,
+      "pairs_under_different_rubrics": [],
+      "status": "measured",
+      "weighting": "quadratic"
     }
   }
 }

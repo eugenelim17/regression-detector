@@ -1496,6 +1496,149 @@ def test_calibrate_names_the_report_file_it_actually_wrote(
     assert not (tmp_path / "reports").exists()
 
 
+def _label_as(
+    tmp_path: Path,
+    db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    who: str,
+    score: str,
+    note: str = "",
+) -> None:
+    scripted_answers(monkeypatch, [who, score, note])
+    main(
+        [
+            "--data-dir",
+            str(tmp_path / "data"),
+            "label",
+            "--db",
+            str(db),
+            "--calibration-dir",
+            str(tmp_path / "calibration"),
+        ]
+    )
+
+
+def test_label_offers_the_same_summaries_to_a_second_labeller(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pending is per person, and the first labeller's score is never shown.
+
+    Being told "already labelled" is what blocked the human-human baseline; being
+    shown the other score is what would make it meaningless.
+    """
+    _, db, _ = judged_fixture(tmp_path, score=5)
+    _label_as(tmp_path, db, monkeypatch, "eugene", "4")
+    capsys.readouterr()
+
+    _label_as(tmp_path, db, monkeypatch, "sam", "3")
+
+    out = capsys.readouterr().out
+    assert "0 already labelled by sam, 1 to go" in out
+    assert "1 label(s) from eugene are in the file and are not shown" in " ".join(out.split())
+    assert "Wrote 1 label" in out
+    labels = load_human_labels(tmp_path / "calibration" / "human_labels.jsonl")
+    assert sorted((item.labeller_id, item.score) for item in labels) == [
+        ("eugene", 4),
+        ("sam", 3),
+    ]
+
+
+def test_label_never_shows_another_labellers_score_or_note(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same anchoring rule that hides the judge applies to the other human.
+
+    A second opinion formed after reading the first measures how persuasive the
+    first was, which would inflate the very human-human coefficient the sitting
+    exists to produce. Who has labelled is printed, because a labeller should know
+    the file is not empty; what they said is not.
+    """
+    _, db, _ = judged_fixture(tmp_path, score=5)
+    _label_as(tmp_path, db, monkeypatch, "eugene", "2", note="drops the invoice number")
+    capsys.readouterr()
+
+    _label_as(tmp_path, db, monkeypatch, "sam", "4")
+
+    out = capsys.readouterr().out
+    assert "drops the invoice number" not in out
+    # The score itself must not appear as a reported value anywhere on the screen.
+    assert "eugene" in out, "who has labelled is deliberately shown"
+    assert "eugene: 2" not in out
+    assert "score 2" not in out
+
+
+def test_calibrate_judge_refuses_to_pool_two_labellers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pooling would enter a double-labelled summary twice, and look like a coefficient.
+
+    Whose agreement with the judge is being reported is a question with a right
+    answer, so it is asked for rather than guessed at.
+    """
+    _, db, _ = judged_fixture(tmp_path, score=5)
+    _label_as(tmp_path, db, monkeypatch, "eugene", "4")
+    _label_as(tmp_path, db, monkeypatch, "sam", "3")
+    capsys.readouterr()
+
+    argv = calibrate_argv(
+        tmp_path, "judge", "--db", str(db), "--calibration-dir", str(tmp_path / "calibration")
+    )
+    code = main(argv)
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "2 labellers" in out
+    assert "--labeller" in out
+
+    assert main([*argv, "--labeller", "eugene"]) == 0
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    section = report["sections"]["judge"]
+    assert section["labeller_id"] == "eugene"
+    assert section["matched"] == 1
+
+
+def test_calibrate_summaries_measures_human_human_agreement(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scale the judge coefficient is read against, as its own section."""
+    _, db, _ = judged_fixture(tmp_path, score=5)
+    _label_as(tmp_path, db, monkeypatch, "eugene", "4")
+    _label_as(tmp_path, db, monkeypatch, "sam", "4")
+    capsys.readouterr()
+
+    code = main(
+        calibrate_argv(tmp_path, "summaries", "--calibration-dir", str(tmp_path / "calibration"))
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    section = report["sections"]["summary_annotators"]
+    assert section["labellers"] == ["eugene", "sam"]
+    assert section["overlap"] == 1
+    assert "eugene vs sam" in out
+
+
+def test_calibrate_summaries_is_unmeasured_until_a_second_person_labels(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recorded as unmeasured with the command that would fix it, never as a zero."""
+    _, db, _ = judged_fixture(tmp_path, score=5)
+    _label_as(tmp_path, db, monkeypatch, "eugene", "4")
+    capsys.readouterr()
+
+    code = main(
+        calibrate_argv(tmp_path, "summaries", "--calibration-dir", str(tmp_path / "calibration"))
+    )
+
+    assert code == 0
+    assert "only one person has scored summaries" in capsys.readouterr().out
+    report = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
+    section = report["sections"]["summary_annotators"]
+    assert section["status"] == "unmeasured"
+    assert "agreement" not in section
+
+
 def test_calibrate_judge_reports_an_interval_beside_the_coefficient(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

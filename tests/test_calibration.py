@@ -16,6 +16,7 @@ from regressor.calibration import (
     SECTION_JUDGE,
     SECTION_MDE,
     SECTION_NOISE_FLOOR,
+    SECTION_SUMMARY_ANNOTATORS,
     STATUS_MEASURED,
     STATUS_UNMEASURED,
     CalibrationError,
@@ -32,6 +33,7 @@ from regressor.calibration import (
     measure_noise_floor,
     noise_floor_section,
     pending_for_labelling,
+    summary_annotator_section,
     summary_fingerprint,
     utc_now_iso,
     write_section,
@@ -58,13 +60,14 @@ def label(
     score: int = 4,
     rubric_hash: str | None = None,
     run_id: str | None = "run_1",
+    labeller_id: str = "tester",
 ) -> HumanLabel:
     return HumanLabel(
         example_id=example_id,
         summary_sha256=summary_fingerprint(summary),
         candidate_summary=summary,
         score=score,
-        labeller_id="tester",
+        labeller_id=labeller_id,
         labelled_at=utc_now_iso(),
         run_id=run_id,
         rubric_hash=rubric_hash,
@@ -125,13 +128,28 @@ def test_a_missing_label_file_means_no_labels_yet(tmp_path: Path) -> None:
     assert load_human_labels(tmp_path / "absent.jsonl") == ()
 
 
-def test_the_same_summary_cannot_be_labelled_twice(tmp_path: Path) -> None:
-    """A second label would weight that item twice and inflate the agreement."""
+def test_one_person_cannot_score_the_same_summary_twice(tmp_path: Path) -> None:
+    """A revisit would weight that item twice and inflate that person's agreement."""
     path = tmp_path / "human_labels.jsonl"
-    append_human_label(path, label())
+    append_human_label(path, label(labeller_id="eugene"))
 
-    with pytest.raises(CalibrationError, match="already has a label"):
-        append_human_label(path, label(score=5))
+    with pytest.raises(CalibrationError, match="has already scored"):
+        append_human_label(path, label(score=5, labeller_id="eugene"))
+
+
+def test_a_second_person_may_score_a_summary_already_scored(tmp_path: Path) -> None:
+    """Two people on one summary is the measurement, not the double-count.
+
+    Keyed on the summary alone, as the refusal first was, a second labeller could
+    not record a single score - every summary already had one - so the
+    human-human baseline was unreachable by construction.
+    """
+    path = tmp_path / "human_labels.jsonl"
+    append_human_label(path, label(score=4, labeller_id="eugene"))
+    append_human_label(path, label(score=5, labeller_id="sam"))
+
+    stored = load_human_labels(path)
+    assert [(item.labeller_id, item.score) for item in stored] == [("eugene", 4), ("sam", 5)]
 
 
 def test_a_corrupt_label_file_is_an_error_not_a_silent_skip(tmp_path: Path) -> None:
@@ -174,8 +192,23 @@ async def test_pending_excludes_what_is_already_labelled(store: Store) -> None:
     run_id = await judged_run(store)
     judged = collect_judged_summaries(store, run_id)
 
-    assert len(pending_for_labelling(judged, [])) == 1
-    assert pending_for_labelling(judged, [label()]) == ()
+    assert len(pending_for_labelling(judged, [], "tester")) == 1
+    assert pending_for_labelling(judged, [label()], "tester") == ()
+
+
+async def test_pending_is_per_labeller_so_a_second_person_has_work(store: Store) -> None:
+    """A second opinion on the same summaries is the human-human baseline.
+
+    Filtered on every label regardless of who wrote it, the second labeller would
+    open the command and be told there was nothing left to score - which is the
+    one sitting this measurement cannot do without.
+    """
+    run_id = await judged_run(store)
+    judged = collect_judged_summaries(store, run_id)
+    first = [label(labeller_id="eugene")]
+
+    assert pending_for_labelling(judged, first, "eugene") == ()
+    assert len(pending_for_labelling(judged, first, "sam")) == 1
 
 
 # --- the judge section ------------------------------------------------------
@@ -477,17 +510,98 @@ def test_the_tier_two_mde_says_when_judge_noise_is_not_counted() -> None:
     assert "no measured noise floor" in payload["tier2_summary"]["assumptions"]
 
 
+# --- two humans on one summary ----------------------------------------------
+
+
+def test_summary_agreement_is_unmeasured_with_one_labeller() -> None:
+    """And it says what the absence costs, rather than reporting a zero.
+
+    An unmeasured instrument recorded as 0.0 would present the judge as having
+    no human baseline *and* look like a measurement of total disagreement.
+    """
+    payload = summary_annotator_section([label(labeller_id="eugene")])
+
+    assert payload["status"] == STATUS_UNMEASURED
+    assert "only one person" in payload["reason"]
+    assert "below human parity" in payload["consequence"]
+    assert "--labeller" in payload["next_step"]
+
+
+def test_summary_agreement_pairs_two_labellers_on_the_same_text() -> None:
+    labels = [
+        label("gold_0001", summary="A", score=4, labeller_id="eugene"),
+        label("gold_0001", summary="A", score=4, labeller_id="sam"),
+        label("gold_0002", summary="B", score=5, labeller_id="eugene"),
+        label("gold_0002", summary="B", score=3, labeller_id="sam"),
+    ]
+    payload = summary_annotator_section(labels)
+
+    assert payload["status"] == STATUS_MEASURED
+    assert payload["labellers"] == ["eugene", "sam"]
+    assert payload["overlap"] == 2
+    # Quadratic, matching the judge figure: a human-human number computed under
+    # different weighting is not the comparison it exists to be.
+    assert payload["agreement"]["weighting"] == "quadratic"
+
+
+def test_summary_agreement_ignores_summaries_only_one_person_scored() -> None:
+    """Agreement is only defined on what both people read."""
+    labels = [
+        label("gold_0001", summary="A", score=4, labeller_id="eugene"),
+        label("gold_0001", summary="A", score=5, labeller_id="sam"),
+        label("gold_0002", summary="B", score=1, labeller_id="eugene"),
+    ]
+    payload = summary_annotator_section(labels)
+
+    assert payload["overlap"] == 1
+    assert payload["labels_by_first"] == 2
+    assert payload["labels_by_second"] == 1
+
+
+def test_summary_agreement_excludes_a_pair_scored_under_different_rubrics() -> None:
+    """The rubric defines the scale, so a cross-rubric pair measures the edit."""
+    labels = [
+        label("gold_0001", summary="A", score=5, labeller_id="eugene", rubric_hash="aa"),
+        label("gold_0001", summary="A", score=2, labeller_id="sam", rubric_hash="bb"),
+        label("gold_0002", summary="B", score=4, labeller_id="eugene", rubric_hash="aa"),
+        label("gold_0002", summary="B", score=4, labeller_id="sam", rubric_hash="aa"),
+    ]
+    payload = summary_annotator_section(labels)
+
+    assert payload["overlap"] == 1
+    assert payload["pairs_under_different_rubrics"] == ["gold_0001"]
+
+
+def test_summary_agreement_refuses_to_pick_a_pair_out_of_three() -> None:
+    """Which two people a coefficient is between is not a thing to guess."""
+    labels = [
+        label("gold_0001", summary="A", score=4, labeller_id=name)
+        for name in ("eugene", "sam", "dana")
+    ]
+    payload = summary_annotator_section(labels)
+
+    assert payload["status"] == STATUS_UNMEASURED
+    assert "3 people" in payload["reason"]
+    assert "--labellers" in payload["next_step"]
+
+    chosen = summary_annotator_section(labels, labellers=("eugene", "sam"))
+    assert chosen["status"] == STATUS_MEASURED
+    assert chosen["overlap"] == 1
+
+
 # --- the report file --------------------------------------------------------
 
 
 def test_sections_merge_rather_than_overwrite(tmp_path: Path) -> None:
-    """The four measurements cost different things; one must not erase another."""
+    """The measurements cost different things; one must not erase another."""
     path = tmp_path / "calibration.json"
     write_section(path, SECTION_ANNOTATORS, {"status": STATUS_UNMEASURED})
     report = write_section(path, SECTION_JUDGE, {"status": STATUS_MEASURED})
 
     assert set(report["sections"]) == {SECTION_JUDGE, SECTION_ANNOTATORS}
-    assert sorted(report["missing_sections"]) == sorted([SECTION_NOISE_FLOOR, SECTION_MDE])
+    assert sorted(report["missing_sections"]) == sorted(
+        [SECTION_SUMMARY_ANNOTATORS, SECTION_NOISE_FLOOR, SECTION_MDE]
+    )
     assert load_report(path)["sections"][SECTION_ANNOTATORS]["status"] == STATUS_UNMEASURED
 
 
