@@ -18,7 +18,7 @@ the store; the run ids are quoted so each one can be re-derived.
 
 ## Instrument reliability
 
-Four properties of the measuring apparatus, measured before any result was
+Five properties of the measuring apparatus, measured before any result was
 trusted. The published report puts them above its own results for the same
 reason they come first here: a pass rate read without them is a number anyone
 can draw a conclusion from and nobody can defend.
@@ -26,6 +26,7 @@ can draw a conclusion from and nobody can defend.
 | instrument | value | 95% CI | n |
 |---|---|---|---|
 | Judge vs. human | κ = 0.573 quadratic-weighted | [0.326, 0.784] | 41 labels |
+| Human vs. human (summaries) | κ = 0.636 quadratic-weighted | [0.379, 0.848] | 41 summaries |
 | Annotator vs. annotator | κ = 0.739 unweighted | [0.589, 0.879] | 51 cases |
 | Tier-1 noise floor | 2.08pp span, sd 0.73pp | — | 10 repeats |
 | Tier-2 noise floor | 0.122 points, sd 0.038 | — | 10 repeats |
@@ -111,11 +112,41 @@ it is the same account/technical seam that `v4_auth_is_technical` broke eight
 cases on below. The 95% interval still straddles 0.60, so 51 cases cannot settle
 whether agreement clears the conventional bar.
 
-The figure is category agreement only. There is no human-human baseline for
-summary quality, so it is unknown whether the judge's 0.573 sits below human
-parity or at it. The six `account` cases in the holdout are deliberately still
-unlabelled by the second annotator, since a second reading spends the holdout
-exactly as a first one does.
+The figure is category agreement only, and the six `account` cases in the holdout
+are deliberately still unlabelled by the second annotator, since a second reading
+spends the holdout exactly as a first one does.
+
+**The judge's 0.573 now has a scale to be read against, and it reads as human
+parity.** Two people scoring the same 41 summaries independently agree at a
+quadratic-weighted κ of 0.636, 95% interval [0.379, 0.848]. The judge's 0.573
+sits inside that interval and the two intervals overlap almost entirely; raw
+agreement is 78.0% between the two people and 75.6% between judge and person,
+and both are within one point on 97.6% of pairs. The gap between a judge and a
+human on this task is about one case in forty-one.
+
+That settles a question this project could not otherwise answer. Had the two
+people reached 0.9, the judge would have been the weak link and the rubric worth
+rewriting; at 0.636 the honest reading is that summary quality is irreducibly
+fuzzy at this rubric's edge and a rewrite would be churn — which is the same
+conclusion the symmetric confusion matrix supported, now with independent
+evidence behind it. A rubric edit invalidates all 41 labels and resets the
+tier-2 baseline, so it is not a free response to a coefficient that looks low.
+
+Two things about the human figure must not be rounded off when it is quoted.
+**The disagreement is one-directional**: of nine disagreements, eight are the
+second labeller scoring lower — seven by one point, five of those a 5 against a
+4, and one by two — mean difference −0.195. That is a scale offset at the 4/5 boundary rather than noise, so 0.636 is
+depressed by something a shared pass over that boundary would reduce, while the
+judge's 0.573 is depressed by symmetric scatter, which calibrating two people
+against each other would not touch. Both land near 0.6 for different reasons.
+**And the two sittings were not equally careful**: excluding breaks, the first
+labeller spent 41.5 seconds per summary and the second 18.1. Time tracked email
+length in both sittings and the second labeller's disagreements do not
+concentrate in the fastest items, so this is not visible carelessness — but it
+makes 0.636 a conservative estimate of what two equally careful people would
+reach, which means the judge's parity claim rests on the weaker of the two
+readings available. The second labeller also wrote no notes, so the reasoning
+behind nine disagreements survives on one side only.
 
 ### The statistics are validated against known ground truth
 
@@ -612,8 +643,21 @@ time:
 uv run regressor calibrate noise-floor --prompt v1_baseline --runs 10
 uv run regressor calibrate mde
 uv run regressor label                  # scores summaries with the judge hidden
-uv run regressor calibrate judge
 uv run regressor calibrate annotators
+
+# Name the run both times. Labels are fingerprinted by the exact summary text
+# they were written against, so a `calibrate judge` left to default to the
+# pinned baseline silently recomputes the coefficient on whichever labels that
+# run happens to reproduce - which is how the committed 0.573 was once
+# overwritten by a 0.538 measured on 27 of the 41 labels.
+uv run regressor calibrate judge --run <run_id> --labeller eugene
+
+# The human-human baseline for summary quality. A second person scores the same
+# summaries blind - pending is per labeller, and no other labeller's score is
+# ever shown - and then the two are compared with each other rather than with
+# the judge. `--run` is what makes them the same summaries.
+uv run regressor label --run <run_id> --labeller sam
+uv run regressor calibrate summaries
 ```
 
 ### In CI

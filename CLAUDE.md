@@ -171,10 +171,12 @@ uv run regressor run --prompt v1_baseline --samples 5 --no-cache
 
 # Calibrate the instruments. All four write into reports/calibration.json.
 uv run regressor calibrate annotators          # ground-truth reproducibility
-uv run regressor calibrate judge               # judge vs human labels
+uv run regressor calibrate judge --labeller <id>   # judge vs one person's labels
+uv run regressor calibrate summaries           # two people on the same summaries
 uv run regressor calibrate noise-floor --prompt v1_baseline --runs 10
 uv run regressor calibrate mde                 # smallest detectable change
 uv run regressor label                         # score summaries, judge hidden
+uv run regressor label --labeller <id>         # a second person's blind scores
 
 # Detect regressions. `compare` exits 1 on BLOCK and 0 otherwise.
 uv run regressor baseline                      # show the pinned production run
@@ -1005,9 +1007,11 @@ tier-2 slices sit under twenty paired cases, because only 41 of 96 dev cases
 carry a reference summary, so a summary-quality regression inside a slice
 cannot be detected here at all.
 
-The one calibration still missing is a human-human baseline on summary
-quality: the annotator kappa is category agreement, so it is unknown whether
-0.573 sits below human parity or at it.
+The one calibration still missing as of this session is a human-human baseline
+on summary quality: the annotator kappa is category agreement, so it was unknown
+whether 0.573 sits below human parity or at it. It has since been measured at
+0.636 and the answer is "at it" - the note at the end of this document records
+what that does and does not license.
 
 The `account` annotation gap is closed. The second annotator labelled the 21
 dev-split `account` cases - every account case outside the holdout - which took
@@ -1072,3 +1076,98 @@ is now the path actually written.
 Each fix has a test that was checked against the old implementation by reverting
 it: the first fails on the false message, the second on an uncaught EOFError, the
 third on the wrong filename.
+
+Human-human summary agreement is measured, and the judge is at human parity.
+`summary_annotators` is a fifth section in `reports/calibration.json` and a fifth
+instrument in the published panel, second in the order, directly under the judge
+coefficient it exists to give a scale to. A judge at 0.573 is a different finding
+depending on whether two people on the same summaries reach 0.9 or 0.6: the first
+says the judge is the weak link and the rubric is worth rewriting, the second
+says summary quality is irreducibly fuzzy at this rubric's edge and a rewrite
+would be churn. Nothing else in the project can tell those apart, and a rubric
+edit costs all 41 labels, which is why this measurement had to precede any
+response to the judge figure.
+
+Two people scoring the same 41 summaries blind agree at a quadratic-weighted
+kappa of **0.636**, 95% interval [0.379, 0.848], against the judge's 0.573
+[0.326, 0.784] on the same 41 items. The judge's point estimate is inside the
+human interval and the intervals overlap almost entirely; raw agreement is 78.0%
+human-human against 75.6% judge-human, and both are within one point on 97.6% of
+pairs. So the rubric is not rewritten, and now for a second reason: the symmetric
+confusion matrix said a rewrite had nothing to fix, and the human baseline says
+there is no headroom above the judge to fix it toward. **Treat the rubric as
+settled unless the judge matrix develops a consistent sign.**
+
+Three things about that figure must not be rounded off when it is quoted.
+
+**The human disagreement is one-directional and the judge's is not**, which is
+why both landing near 0.6 does not mean they are the same kind of near-0.6. Eight
+of nine human disagreements are the second labeller scoring lower - seven by one
+point, five of those a 5 against a 4, and one by two - mean difference -0.195: a
+scale offset at the 4/5 boundary. The
+judge scatters symmetrically around the first labeller, five high and five low,
+mean -0.024. A shared pass over the 4/5 boundary would raise the human ceiling
+and would do nothing for the judge, so the parity claim is a statement about
+today's rubric rather than about the best agreement two people could reach on it.
+
+**The two sittings were not equally careful.** Excluding breaks, the first
+labeller spent 41.5 seconds per summary and the second 18.1, below the 20-40 the
+handed-out guide asked for. Time tracked email length in both sittings - r = 0.42
+for the second labeller against 0.32 for the first - and the second labeller's
+disagreements do not concentrate in the fastest items, 5 of 21 against 3 of 17,
+so there is no visible carelessness to point at. It still means 0.636 is a floor
+on what two equally careful people would reach, and the parity conclusion rests
+on the weaker of the two available readings. A future sitting should be paced,
+not just counted.
+
+**The second labeller wrote no notes**, so nine disagreements exist as numbers
+with reasoning on one side only. The seven one-point gaps are recoverable by
+inspection, sitting at the known 4/5 boundary; the single two-point gap is not
+recoverable without asking the person. `docs/summary-scoring-rules.md` asks for notes on hesitations
+and that instruction needs to be louder, because the notes are the only thing
+that makes a disagreement readable and they cannot be reconstructed later.
+
+The interval straddles 0.60 exactly as the judge's and the annotators' do, so 41
+items do not settle whether human agreement clears the conventional bar either.
+What the measurement settles is the comparison, not the absolute level.
+
+**The blocker was a dedup key, and it was invisible.** `append_human_label`
+refused a second label for the same (case, summary) regardless of who wrote it,
+and `pending_for_labelling` filtered on every label the same way. So a second
+labeller opening `regressor label` would have been told every summary was already
+done, and had they got past that, the append would have refused each score. The
+human-human baseline was unreachable by construction, not merely unmeasured - and
+nothing said so, because the single-labeller case these functions were written
+for behaves identically. The key is now `(labeller, case, summary)`: two *people*
+scoring one summary is the measurement, while one person scoring it twice is
+still the double-count the original refusal was for.
+
+`label` therefore asks who is labelling *before* computing what is pending, which
+is a visible reordering of that command. It also prints how many labels the file
+holds from other people without printing any of them - an anchored second opinion
+measures how persuasive the first was, exactly as an anchored label measures how
+persuasive the judge was.
+
+**`calibrate judge` now names whose agreement it reports.** With two labellers on
+file, pooling them would enter a double-labelled summary twice and weight it
+against whichever summaries happen to be scored by both - quietly, since the
+result would still look like a coefficient. It refuses without `--labeller` once
+more than one person has labelled, and records `labeller_id` in the section.
+Pairing in `calibrate summaries` is on the exact summary text under the same
+rubric, for the reason `judge_section` already excludes cross-rubric labels: the
+rubric defines the scale, so a cross-rubric pair measures the edit rather than the
+disagreement.
+
+Two things found while verifying this are worth keeping. Running `calibrate judge`
+without `--run` re-measured the judge against the *pinned baseline* run, which
+produced only 27 of the 41 labelled summaries, and wrote 0.538 over the committed
+0.573 - the tool correctly reported the other 14 as stale, and the command was
+still wrong. The session-5 warning about what selects a run for human labels
+applies to the person typing it, not only to the code. Re-run as
+`calibrate judge --run run_20261111T024128Z_a443e4 --labeller eugene`, it
+reproduced 0.5732586068855084 and the identical confusion matrix, which is at
+least an independent confirmation that the committed figure is a function of its
+inputs. And `_print_sections` now prints the report path relative to the working
+directory when it sits inside it: naming the real file made the common case an
+absolute path long enough to wrap, which is harder to read than the hardcoded
+title it replaced.
