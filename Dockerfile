@@ -22,7 +22,12 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.4 /uv /usr/local/bin/uv
 WORKDIR /app
 
 # Dependency layer: cached until the lockfile actually changes.
-COPY pyproject.toml uv.lock README.md ./
+#
+# README.md and LICENSE are here because `pyproject.toml` names both - `readme`
+# and `license = { file = ... }` - and hatchling resolves them at build time, so
+# the image fails to build without them rather than merely shipping without
+# them. CI caught exactly that when the licence was added.
+COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --no-install-project --no-dev
 
 # Source layer.
