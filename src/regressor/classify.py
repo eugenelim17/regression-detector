@@ -8,6 +8,7 @@ needed to attribute a later score change to a cause.
 """
 
 import json
+import os
 import time
 from functools import lru_cache
 
@@ -28,6 +29,12 @@ from regressor.contracts import (
     PromptConfig,
 )
 
+ENV_API_KEY = "OPENAI_API_KEY"
+
+
+class MissingCredentialsError(RuntimeError):
+    """No provider key is configured, so nothing can be measured."""
+
 
 @lru_cache(maxsize=1)
 def get_client() -> AsyncOpenAI:
@@ -35,7 +42,19 @@ def get_client() -> AsyncOpenAI:
 
     Callers inject their own client for tests and for evaluating an alternative
     provider; nothing in this module reaches for global state otherwise.
+
+    A blank key is treated as a missing one. `cp .env.example .env` produces
+    exactly that - `OPENAI_API_KEY=` - and the SDK accepts an empty string,
+    so without this check the first sign of a forgotten key would be every
+    case failing with a 401, which reads as an outage rather than a setup step.
     """
+    if not os.environ.get(ENV_API_KEY, "").strip():
+        raise MissingCredentialsError(
+            f"{ENV_API_KEY} is not set, so no model can be called. Put your key in the "
+            f"gitignored .env (copy .env.example) or export it in this shell. "
+            f"--dry-run, the tests, and every command that only reads recorded runs "
+            f"work without one."
+        )
     return AsyncOpenAI()
 
 

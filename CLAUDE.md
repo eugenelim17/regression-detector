@@ -1260,3 +1260,22 @@ in `.regressor/runs.db`, which is gitignored and per-machine, so these numbers
 and not those rows are the durable record. **The holdout is retired. There is no
 second spend, and nothing in this repository should be measured on those 24
 cases again.**
+
+A missing provider key now stops a run before anything happens, rather than
+crashing. Found by cloning the public repository fresh and following the README
+the way a stranger would: the first real command without a key ended in a raw
+`openai.OpenAIError` traceback. Worse was the blank key, which is exactly what
+`cp .env.example .env` produces - the SDK accepts an empty string, every case
+then failed with a 401, and the run reported a provider outage and exited 3. The
+output was technically right and named the wrong cause: a setup step read as
+the provider's bad afternoon.
+
+`get_client` now treats an unset, empty or whitespace key as missing and raises
+`MissingCredentialsError`, which `main` reports in one line and maps to
+`EXIT_INFRASTRUCTURE`. It is 3 rather than 1 because the measurement did not
+happen, which is the same answer CI already gets from a fork pull request
+withheld the secret. The check sits at client construction, before
+`start_run`, so nothing is recorded; `--dry-run`, the tests and every command
+that reads recorded runs never build a client and still need no key. The test
+covers all three key states and was checked against the old implementation,
+where it fails on the traceback and on the 401 path respectively.

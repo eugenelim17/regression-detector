@@ -19,6 +19,7 @@ from regressor.alerts import (
 )
 from regressor.baseline import load_pointer
 from regressor.calibration import load_human_labels
+from regressor.classify import get_client
 from regressor.cli import (
     EXIT_INFRASTRUCTURE,
     EXIT_INTERRUPTED,
@@ -271,6 +272,47 @@ def test_a_floating_model_alias_in_the_prompt_is_refused(tmp_path: Path) -> None
     dataset_with(tmp_path, golden("gold_0001"))
 
     assert main(run_argv(tmp_path, "--dry-run")) == 1
+
+
+@pytest.mark.parametrize("key", [None, "", "   "], ids=["unset", "blank", "whitespace"])
+def test_a_run_without_a_provider_key_stops_cleanly_and_records_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    key: str | None,
+) -> None:
+    # Blank is the case that matters most: `cp .env.example .env` writes
+    # `OPENAI_API_KEY=`, and the SDK accepts an empty string, so a forgotten
+    # key used to surface as a raw traceback (unset) or as every case failing
+    # with a 401 (blank) - neither of which says "set your key".
+    get_client.cache_clear()
+    if key is None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", key)
+    prompt_file(tmp_path)
+    dataset_with(tmp_path, golden("gold_0001"))
+
+    code = main(run_argv(tmp_path))
+
+    out = capsys.readouterr().out
+    assert code == EXIT_INFRASTRUCTURE
+    assert "OPENAI_API_KEY is not set" in out
+    assert "Traceback" not in out
+    with open_store(tmp_path / "runs.db") as store:
+        assert store.list_runs() == ()
+
+
+def test_a_dry_run_needs_no_provider_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    get_client.cache_clear()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    prompt_file(tmp_path)
+    dataset_with(tmp_path, golden("gold_0001"))
+
+    assert main(run_argv(tmp_path, "--dry-run")) == 0
+    assert "nothing was called" in capsys.readouterr().out
 
 
 def test_a_full_run_reports_both_tiers_separately_and_records_rows(

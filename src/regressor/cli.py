@@ -108,6 +108,7 @@ from regressor.calibration import (
 from regressor.calibration import (
     utc_now_iso as calibration_now,
 )
+from regressor.classify import MissingCredentialsError
 from regressor.compare import (
     CHANGE_BROKEN,
     CHANGE_FIXED,
@@ -3242,6 +3243,14 @@ def main(argv: list[str] | None = None) -> int:
         # argument. Only unexpected failures are left to raise.
         console.print(f"[red]{exc}[/red]")
         return 1
+    except MissingCredentialsError as exc:
+        # Raised before any call is made and before a run row is written, so
+        # nothing is recorded. Exit 3 rather than 1: the measurement did not
+        # happen, which is the same answer CI gets from a fork pull request
+        # that is withheld the secret, and `.github/exit-triage.sh` already
+        # reports that as infrastructure rather than as a regression.
+        console.print(f"[red]{exc}[/red]")
+        return EXIT_INFRASTRUCTURE
     except (KeyboardInterrupt, EOFError):
         # Deliberately makes no claim about what was written. It is not true of
         # every command: a sitting appends each case as it is confirmed and a run
