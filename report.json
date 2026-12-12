@@ -1,0 +1,949 @@
+{
+  "calibration": [
+    {
+      "ci_high": 0.7843726521412472,
+      "ci_low": 0.32554112554112535,
+      "detail": "quadratic-weighted, because the scores are ordinal and being one point out is not the same mistake as being four points out",
+      "key": "judge_kappa",
+      "label": "Judge vs. human",
+      "measured_at": "2026-12-11T15:24:09+00:00",
+      "n": 41,
+      "next_step": null,
+      "unit": "quadratic kappa",
+      "unmeasured_reason": null,
+      "value": 0.5732586068855084
+    },
+    {
+      "ci_high": 0.8484288354898337,
+      "ci_low": 0.37923576063446296,
+      "detail": "the scale the judge coefficient above is read against: it says whether that number is a mediocre judge or a hard task",
+      "key": "summary_annotator_kappa",
+      "label": "Human vs. human (summaries)",
+      "measured_at": "2026-12-11T17:48:56+00:00",
+      "n": 41,
+      "next_step": null,
+      "unit": "quadratic kappa",
+      "unmeasured_reason": null,
+      "value": 0.636094674556213
+    },
+    {
+      "ci_high": 0.8789317507418398,
+      "ci_low": 0.5891514500537056,
+      "detail": "the ceiling on every tier-1 number: the model cannot be scored above it",
+      "key": "annotator_kappa",
+      "label": "Annotator vs. annotator",
+      "measured_at": "2026-12-11T14:29:46+00:00",
+      "n": 51,
+      "next_step": null,
+      "unit": "unweighted kappa",
+      "unmeasured_reason": null,
+      "value": 0.7392045454545455
+    },
+    {
+      "ci_high": null,
+      "ci_low": null,
+      "detail": "observed span over 10 repeats of one unchanged prompt with the cache off; sd 0.0073",
+      "key": "tier1_floor",
+      "label": "Tier-1 noise floor",
+      "measured_at": "2026-12-09T16:04:23+00:00",
+      "n": 10,
+      "next_step": null,
+      "unit": "pass-rate proportion",
+      "unmeasured_reason": null,
+      "value": 0.02083333333333337
+    },
+    {
+      "ci_high": null,
+      "ci_low": null,
+      "detail": "observed span over 10 repeats of one unchanged prompt with the cache off; sd 0.0378",
+      "key": "tier2_floor",
+      "label": "Tier-2 noise floor",
+      "measured_at": "2026-12-09T16:04:23+00:00",
+      "n": 10,
+      "next_step": null,
+      "unit": "rubric points",
+      "unmeasured_reason": null,
+      "value": 0.12195121951219434
+    },
+    {
+      "ci_high": null,
+      "ci_low": null,
+      "detail": "the smallest change detectable at 80% power by exact McNemar on discordant pairs, n=96",
+      "key": "tier1_mde",
+      "label": "Tier-1 MDE",
+      "measured_at": "2026-12-09T16:08:47+00:00",
+      "n": 96,
+      "next_step": null,
+      "unit": "pass-rate proportion",
+      "unmeasured_reason": null,
+      "value": 0.13209842485662163
+    },
+    {
+      "ci_high": null,
+      "ci_low": null,
+      "detail": "the smallest change detectable at 80% power by paired bootstrap on the mean judged score, n=41",
+      "key": "tier2_mde",
+      "label": "Tier-2 MDE",
+      "measured_at": "2026-12-09T16:08:47+00:00",
+      "n": 41,
+      "next_step": null,
+      "unit": "rubric points",
+      "unmeasured_reason": null,
+      "value": 0.3136829450483333
+    }
+  ],
+  "comparison": {
+    "alpha": 0.05,
+    "baseline": {
+      "dataset_hash": "e441408ec19c0c82b06c9ae8b2d33f00e274f8b43f36fc53e204a083e62dd3e5",
+      "git_sha": "574299a6456ef50f265c009f77a3480a0b628702",
+      "judge_snapshot": "gpt-4o-2024-08-06",
+      "model_snapshot": "gpt-4o-mini-2024-07-18",
+      "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+      "prompt_id": "v1_baseline",
+      "rubric_hash": "9f1414d2916609cd97f1ce3d540d536b1815bb57d69604e1065e64f078b77cd8",
+      "run_id": "run_20261212T154935Z_acfec9",
+      "started_at": "2026-12-12T15:49:35+00:00"
+    },
+    "candidate": {
+      "dataset_hash": "e441408ec19c0c82b06c9ae8b2d33f00e274f8b43f36fc53e204a083e62dd3e5",
+      "git_sha": "574299a6456ef50f265c009f77a3480a0b628702",
+      "judge_snapshot": "gpt-4o-2024-08-06",
+      "model_snapshot": "gpt-4o-mini-2024-07-18",
+      "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+      "prompt_id": "v1_baseline",
+      "rubric_hash": "9f1414d2916609cd97f1ce3d540d536b1815bb57d69604e1065e64f078b77cd8",
+      "run_id": "run_20261212T154953Z_9ad923",
+      "started_at": "2026-12-12T15:49:53+00:00"
+    },
+    "caveats": [
+      {
+        "code": "nothing_changed",
+        "message": "both runs used the same prompt hash and the same model snapshot, so any delta here is the instrument's own noise rather than an effect - which is what `calibrate noise-floor` measures deliberately",
+        "scope": "both",
+        "severity": "warns"
+      }
+    ],
+    "flipped": [
+      {
+        "acceptable_categories": [
+          "technical",
+          "account"
+        ],
+        "after": {
+          "category": "technical",
+          "judge_reason": "The summary omits the customer's desire for a way past the login screen, which is an actionable detail.",
+          "judged_score": 3.0,
+          "summary": "Customer is unable to log in to the app and must uninstall and reinstall it each time to access the login page."
+        },
+        "before": {
+          "category": "technical",
+          "judge_reason": "The summary is faithful and actionable but omits the customer's desire for a solution to bypass the login screen.",
+          "judged_score": 4.0,
+          "summary": "Customer is unable to log in to the app and is stuck on the login page, requiring uninstallation and reinstallation to access."
+        },
+        "change": "tier2_drop",
+        "example_id": "gold_0070",
+        "expected_category": "technical",
+        "in_holdout": false,
+        "input_excerpt": "Do I really have to reinstall the app every time to log in?: I can't go online in the app becuase I only have access to the login page. I now have to uninstall, reinstall, then resync. This app sucks."
+      },
+      {
+        "acceptable_categories": [
+          "billing"
+        ],
+        "after": {
+          "category": "billing",
+          "judge_reason": null,
+          "judged_score": null,
+          "summary": "Customer was overcharged $40 for a 2-mile Uber trip and questions why they were billed as if it were 20 miles."
+        },
+        "before": {
+          "category": "general",
+          "judge_reason": null,
+          "judged_score": null,
+          "summary": "Customer is inquiring about being overcharged $40 for a 2-mile Uber trip, questioning the fare calculation."
+        },
+        "change": "tier1_fixed",
+        "example_id": "gold_0006",
+        "expected_category": "billing",
+        "in_holdout": false,
+        "input_excerpt": "Overcharged $40 on my Uber trip: I had a trip that was 2 miles long, and I was charged $40 USD. Why was I charged a fare for 20 miles? What is wrong with Uber?"
+      },
+      {
+        "acceptable_categories": [
+          "billing"
+        ],
+        "after": {
+          "category": "billing",
+          "judge_reason": "The summary is faithful and actionable but omits the detail that the order was for four 5-packs of frames.",
+          "judged_score": 4.0,
+          "summary": "Customer ordered 20 photo frames but only received 4 and is asking how to get refunded for the 16 missing frames."
+        },
+        "before": {
+          "category": "general",
+          "judge_reason": "The summary is faithful and actionable but omits the detail that the order was for four 5-packs of frames.",
+          "judged_score": 4.0,
+          "summary": "Customer ordered 20 photo frames but only received 4 and is seeking a refund for the 16 missing frames."
+        },
+        "change": "tier1_fixed",
+        "example_id": "gold_0031",
+        "expected_category": "billing",
+        "in_holdout": false,
+        "input_excerpt": "hi: I ordered 4 quantities of 5-pack photo frames (20 total), but have only received 4 frames in total. I'm not sure if this is a seller or Amazon issue - how can I get refunded for the 16 frames that were paid but are missing?"
+      },
+      {
+        "acceptable_categories": [
+          "technical"
+        ],
+        "after": {
+          "category": "technical",
+          "judge_reason": "The summary is faithful and covers the main issue, but it omits the urgency of needing it fixed today.",
+          "judged_score": 4.0,
+          "summary": "Customer reports that shipping notification emails are not being sent to customers, causing issues with tracking information for about 300 orders a day since Monday."
+        },
+        "before": {
+          "category": "technical",
+          "judge_reason": "The summary omits the start date of the issue and the urgency of needing a fix today.",
+          "judged_score": 3.0,
+          "summary": "Customer reports that shipping notification emails are not being sent to customers, causing significant issues with order tracking and customer inquiries."
+        },
+        "change": "tier2_gain",
+        "example_id": "gold_0054",
+        "expected_category": "technical",
+        "in_holdout": false,
+        "input_excerpt": "URGENT: shipping notification emails aren't going out: Hi, your system is not working - it's not emailing customers shipping notifications and trackers, and this is the worst time of the year for this to happen. It started on Monday. Orders are getting marked as shipped on our end and the labels print fine, but the customers never get the email with the tracking number. I checked our settings and\u2026"
+      },
+      {
+        "acceptable_categories": [
+          "technical"
+        ],
+        "after": {
+          "category": "technical",
+          "judge_reason": "The summary is faithful, includes all actionable details, and is concise.",
+          "judged_score": 5.0,
+          "summary": "Customer's Spotify activity stopped showing on Facebook after September 25th despite settings indicating that sharing is enabled and attempts to reconnect the accounts."
+        },
+        "before": {
+          "category": "technical",
+          "judge_reason": "The summary is faithful and covers the main issue, but it omits the customer's request for a solution.",
+          "judged_score": 4.0,
+          "summary": "Customer's Spotify activity stopped showing on Facebook after September 25th despite settings indicating they are still connected and sharing is enabled."
+        },
+        "change": "tier2_gain",
+        "example_id": "gold_0119",
+        "expected_category": "technical",
+        "in_holdout": false,
+        "input_excerpt": "Spotify activity stopped showing on Facebook after Sept 25: I have an issue where my Spotify activity does not show up on Facebook anymore. The last time it showed a song is September 25th, and I've been listening every day since. I like having it on because a few friends and I share music that way, and they've started asking if I stopped using Spotify. I checked the Spotify settings and sharing\u2026"
+      }
+    ],
+    "power": 0.8,
+    "thresholds": {
+      "absent": [],
+      "tier1_noise_span": 0.02083333333333337,
+      "tier1_stored_mde": 0.13209842485662163,
+      "tier2_noise_span": 0.12195121951219434,
+      "tier2_stored_mde": 0.3136829450483333
+    },
+    "tier1": [
+      {
+        "baseline_pass_rate": 0.8541666666666666,
+        "both_fail": 12,
+        "both_pass": 82,
+        "candidate_pass_rate": 0.875,
+        "delta_cases": 2,
+        "delta_pass_rate": 0.020833333333333332,
+        "discordant_rate": 0.020833333333333332,
+        "exceeds_measured_noise_floor": false,
+        "grader": "category_match",
+        "min_flips_for_significance": 6,
+        "n_pairs": 96,
+        "newly_broken": 0,
+        "newly_broken_ids": [],
+        "newly_fixed": 2,
+        "newly_fixed_ids": [
+          "gold_0006",
+          "gold_0031"
+        ],
+        "odds_ratio": null,
+        "p_value": 0.5,
+        "remeasured_mde": {
+          "discordant_rate": 0.020833333333333332,
+          "discordant_rate_source": "measured from this pair: 2 of 96 case(s) changed verdict",
+          "effect_pass_rate_points": null,
+          "note": "no effect is detectable at 80% power with n=96 under this discordant rate: even a wholly one-directional change would need about 374 cases"
+        },
+        "test": "exact binomial",
+        "tier": 1,
+        "underpowered": true
+      },
+      {
+        "baseline_pass_rate": 1.0,
+        "both_fail": 0,
+        "both_pass": 96,
+        "candidate_pass_rate": 1.0,
+        "delta_cases": 0,
+        "delta_pass_rate": 0.0,
+        "discordant_rate": 0.0,
+        "exceeds_measured_noise_floor": null,
+        "grader": "parse_valid",
+        "min_flips_for_significance": 6,
+        "n_pairs": 96,
+        "newly_broken": 0,
+        "newly_broken_ids": [],
+        "newly_fixed": 0,
+        "newly_fixed_ids": [],
+        "odds_ratio": null,
+        "p_value": 1.0,
+        "remeasured_mde": null,
+        "test": "exact binomial",
+        "tier": 1,
+        "underpowered": true
+      }
+    ],
+    "tier2": {
+      "baseline_mean": 4.439024390243903,
+      "candidate_mean": 4.463414634146342,
+      "cases_better": 2,
+      "cases_worse": 1,
+      "ci_high": 0.0975609756097561,
+      "ci_low": -0.04878048780487805,
+      "confidence": 0.95,
+      "exceeds_measured_noise_floor": false,
+      "excludes_zero": false,
+      "grader": "summary_quality",
+      "largest_drops": [
+        {
+          "delta": -1.0,
+          "example_id": "gold_0070"
+        }
+      ],
+      "mean_difference": 0.024390243902439025,
+      "n": 41,
+      "p_value": 0.7704,
+      "resamples": 10000,
+      "standardised_effect": 0.08942483592094652,
+      "test": "paired bootstrap",
+      "tier": 2
+    }
+  },
+  "noise_floor_held": [],
+  "policy": {
+    "_note": "warn_drop and block_drop are read from this file. measured_noise_floor is recorded for review only - it is re-read from reports/calibration.json at decision time, so a re-measured floor takes effect immediately and a drop at or inside it can never BLOCK however this file is edited.",
+    "alpha": 0.05,
+    "require_significance_to_block": true,
+    "schema_version": 1,
+    "slice_max_verdict": "WARN",
+    "tier1": {
+      "block_drop": 0.02083333333333337,
+      "measured_noise_floor": 0.02083333333333337,
+      "source": "derived from the measured noise floor: max(observed span, z*sd*sqrt(2)) = 0.02083",
+      "unit": "pass-rate proportion",
+      "warn_drop": 0.02083333333333337
+    },
+    "tier2": {
+      "block_drop": 0.12195121951219434,
+      "measured_noise_floor": 0.12195121951219434,
+      "source": "derived from the measured noise floor: max(observed span, z*sd*sqrt(2)) = 0.12195",
+      "unit": "rubric points",
+      "warn_drop": 0.12195121951219434
+    },
+    "warn_on_caveats": [
+      "rubric_changed",
+      "judge_changed",
+      "judge_absent",
+      "two_variables_changed",
+      "dataset_changed",
+      "not_an_eval_run"
+    ]
+  },
+  "reasons": [],
+  "slices": {
+    "collapsed": [
+      {
+        "identical_to": [
+          "difficulty:hard"
+        ],
+        "tested_as": "slice:ambiguous"
+      }
+    ],
+    "excluded": [
+      {
+        "reason": "no cases carry this tag, so there is nothing to test - it is a registered label with no members, not a null result",
+        "slice": "slice:typos"
+      },
+      {
+        "reason": "no cases carry this tag, so there is nothing to test - it is a registered label with no members, not a null result",
+        "slice": "slice:sarcastic"
+      }
+    ],
+    "family_sizes": {
+      "tier1": 12,
+      "tier2": 11
+    },
+    "fdr_alpha": 0.05,
+    "min_slice_n": 20,
+    "slices": [
+      {
+        "cases": 21,
+        "identical_to": [],
+        "name": "category:account",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 21,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": false
+          },
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 8,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": true
+          }
+        ]
+      },
+      {
+        "cases": 25,
+        "identical_to": [],
+        "name": "category:billing",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.08,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 25,
+            "p_value": 0.5,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": false
+          },
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 9,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": true
+          }
+        ]
+      },
+      {
+        "cases": 22,
+        "identical_to": [],
+        "name": "category:general",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 22,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": false
+          },
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 10,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": true
+          }
+        ]
+      },
+      {
+        "cases": 28,
+        "identical_to": [],
+        "name": "category:technical",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 28,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": false
+          },
+          {
+            "absent_reason": null,
+            "effect": 0.07142857142857142,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 14,
+            "p_value": 0.7812,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": true
+          }
+        ]
+      },
+      {
+        "cases": 53,
+        "identical_to": [],
+        "name": "difficulty:easy",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.018867924528301886,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 53,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": false
+          },
+          {
+            "absent_reason": null,
+            "effect": 0.08333333333333333,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 24,
+            "p_value": 0.2502,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": false
+          }
+        ]
+      },
+      {
+        "cases": 21,
+        "identical_to": [],
+        "name": "difficulty:medium",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.047619047619047616,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 21,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": false
+          },
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 8,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": true
+          }
+        ]
+      },
+      {
+        "cases": 22,
+        "identical_to": [
+          "difficulty:hard"
+        ],
+        "name": "slice:ambiguous",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 22,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": false
+          },
+          {
+            "absent_reason": null,
+            "effect": -0.1111111111111111,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 9,
+            "p_value": 0.7034,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": true
+          }
+        ]
+      },
+      {
+        "cases": 30,
+        "identical_to": [],
+        "name": "slice:long",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 30,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": false
+          },
+          {
+            "absent_reason": null,
+            "effect": 0.15384615384615385,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 13,
+            "p_value": 0.2232,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": true
+          }
+        ]
+      },
+      {
+        "cases": 37,
+        "identical_to": [],
+        "name": "slice:mentions_brand",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.05405405405405406,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 37,
+            "p_value": 0.5,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": false
+          },
+          {
+            "absent_reason": null,
+            "effect": 0.05555555555555555,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 18,
+            "p_value": 0.715,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": true
+          }
+        ]
+      },
+      {
+        "cases": 2,
+        "identical_to": [],
+        "name": "slice:mixed_language",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 2,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": true
+          },
+          {
+            "absent_reason": "1 judged pair(s): a paired bootstrap needs at least 2, because one pair has no sampling distribution and its interval and p-value would be decided by construction rather than by evidence",
+            "effect": 0.0,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 1,
+            "p_value": null,
+            "q_value": null,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": true
+          }
+        ]
+      },
+      {
+        "cases": 66,
+        "identical_to": [],
+        "name": "slice:short",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.030303030303030304,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 66,
+            "p_value": 0.5,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": false
+          },
+          {
+            "absent_reason": null,
+            "effect": -0.03571428571428571,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 28,
+            "p_value": 0.7066,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": false
+          }
+        ]
+      },
+      {
+        "cases": 9,
+        "identical_to": [],
+        "name": "slice:uninformative_subject",
+        "tiers": [
+          {
+            "absent_reason": null,
+            "effect": 0.1111111111111111,
+            "effect_unit": "pass-rate proportion",
+            "grader": "category_match",
+            "n": 9,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 1,
+            "underpowered_by_flips": true,
+            "underpowered_by_size": true
+          },
+          {
+            "absent_reason": null,
+            "effect": 0.0,
+            "effect_unit": "rubric points out of five",
+            "grader": "summary_quality",
+            "n": 2,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "tier": 2,
+            "underpowered_by_flips": null,
+            "underpowered_by_size": true
+          }
+        ]
+      }
+    ],
+    "warnings": [
+      "11 slice result(s) have fewer than 20 paired cases and are UNDERPOWERED - reported, not to be concluded from: slice:mixed_language (tier 1, n=2), slice:uninformative_subject (tier 2, n=2), category:account (tier 2, n=8), difficulty:medium (tier 2, n=8), category:billing (tier 2, n=9), slice:ambiguous (tier 2, n=9), slice:uninformative_subject (tier 1, n=9), category:general (tier 2, n=10), slice:long (tier 2, n=13), category:technical (tier 2, n=14), slice:mentions_brand (tier 2, n=18)",
+      "slice:ambiguous and difficulty:hard select identical rows and were tested once: they are one hypothesis, and correcting across both would count it twice",
+      "slice:typos was not tested: no cases carry this tag, so there is nothing to test - it is a registered label with no members, not a null result",
+      "slice:sarcastic was not tested: no cases carry this tag, so there is nothing to test - it is a registered label with no members, not a null result"
+    ]
+  },
+  "trend": {
+    "band": {
+      "centre": 0.8541666666666666,
+      "half_width": 0.02083333333333337,
+      "high": 0.875,
+      "low": 0.8333333333333333,
+      "source": "the measured noise floor: max(observed span, z*sd*sqrt(2)), drawn around the baseline's pass rate. A point inside this band is a run that cannot be distinguished from the baseline by this instrument"
+    },
+    "grader": "category_match",
+    "limit": 30,
+    "note": null,
+    "points": [
+      {
+        "n": 96,
+        "pass_rate": 0.8541666666666666,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261210T170643Z_f82a49",
+        "started_at": "2026-12-10T17:06:43+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8645833333333334,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261210T170706Z_c84835",
+        "started_at": "2026-12-10T17:07:06+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8645833333333334,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261210T201657Z_c5213d",
+        "started_at": "2026-12-10T20:16:57+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8645833333333334,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261210T201720Z_06ae57",
+        "started_at": "2026-12-10T20:17:20+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.875,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261210T212140Z_beed77",
+        "started_at": "2026-12-10T21:21:40+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8541666666666666,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261210T212202Z_ac68ce",
+        "started_at": "2026-12-10T21:22:02+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.875,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261210T212710Z_7b6d94",
+        "started_at": "2026-12-10T21:27:10+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8645833333333334,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261210T212732Z_b21ca4",
+        "started_at": "2026-12-10T21:27:32+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8645833333333334,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261211T001233Z_4b4a83",
+        "started_at": "2026-12-11T00:12:33+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8645833333333334,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261211T001253Z_74b7c0",
+        "started_at": "2026-12-11T00:12:53+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.875,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261211T001505Z_4f68a8",
+        "started_at": "2026-12-11T00:15:05+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.875,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261211T001525Z_bf9b26",
+        "started_at": "2026-12-11T00:15:25+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8541666666666666,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261211T145942Z_e99fd1",
+        "started_at": "2026-12-11T14:59:42+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8645833333333334,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261211T150004Z_2c728f",
+        "started_at": "2026-12-11T15:00:04+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8645833333333334,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261211T181102Z_c92f94",
+        "started_at": "2026-12-11T18:11:02+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8541666666666666,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "history",
+        "run_id": "run_20261211T181122Z_cfb598",
+        "started_at": "2026-12-11T18:11:22+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.8541666666666666,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "baseline",
+        "run_id": "run_20261212T154935Z_acfec9",
+        "started_at": "2026-12-12T15:49:35+00:00"
+      },
+      {
+        "n": 96,
+        "pass_rate": 0.875,
+        "prompt_hash": "336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f",
+        "prompt_id": "v1_baseline",
+        "role": "candidate",
+        "run_id": "run_20261212T154953Z_9ad923",
+        "started_at": "2026-12-12T15:49:53+00:00"
+      }
+    ],
+    "runs_plotted": 18,
+    "underpowered": false,
+    "unit": "pass-rate proportion"
+  },
+  "verdict": "PASS"
+}

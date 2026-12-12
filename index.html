@@ -1,0 +1,696 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>regressor — PASS — run_20261212T154953Z_9ad923</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --rule: #8883;
+  --muted: #6b7280;
+  --pass: #1a7f37;
+  --warn: #9a6700;
+  --block: #cf222e;
+  --band: #1f6feb24;
+}
+* { box-sizing: border-box; }
+body {
+  font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  margin: 0 auto; max-width: 68rem; padding: 2rem 1.25rem 4rem;
+}
+h1 { font-size: 1.6rem; margin: 0 0 .3rem; letter-spacing: -.01em; }
+h2 {
+  font-size: 1.05rem; margin: 2.4rem 0 .6rem; padding-bottom: .35rem;
+  border-bottom: 1px solid var(--rule); text-transform: uppercase;
+  letter-spacing: .06em;
+}
+h3 { font-size: .95rem; margin: 1.4rem 0 .4rem; }
+p { margin: .5rem 0; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .86em; }
+table { border-collapse: collapse; width: 100%; margin: .7rem 0; font-size: .92rem; }
+th, td { border-bottom: 1px solid var(--rule); padding: .42rem .55rem; text-align: left; }
+th { font-weight: 600; font-size: .82rem; text-transform: uppercase; letter-spacing: .04em; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); font-size: .88rem; }
+.verdict {
+  display: inline-block; padding: .35rem .8rem; border-radius: .4rem;
+  font-weight: 700; letter-spacing: .05em;
+}
+.verdict.pass { background: #1a7f371a; color: var(--pass); }
+.verdict.warn { background: #9a67001a; color: var(--warn); }
+.verdict.block { background: #cf222e1a; color: var(--block); }
+.panel {
+  display: grid; gap: .8rem; margin: .9rem 0;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+}
+.instrument { border: 1px solid var(--rule); border-radius: .5rem; padding: .7rem .8rem; }
+.instrument .label {
+  font-size: .76rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted);
+}
+.instrument .value { font-size: 1.5rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.instrument .value.absent { font-size: .95rem; font-weight: 600; color: var(--warn); }
+.instrument .ci { font-size: .82rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.instrument .detail { font-size: .8rem; color: var(--muted); margin-top: .35rem; }
+.case { border: 1px solid var(--rule); border-left-width: 3px; border-radius: .4rem;
+        padding: .65rem .85rem; margin: .7rem 0; }
+.case.broke { border-left-color: var(--block); }
+.case.fixed { border-left-color: var(--pass); }
+.case .email { color: var(--muted); font-size: .86rem; margin: .3rem 0 .5rem; }
+.before { color: var(--block); }
+.after { color: var(--pass); }
+blockquote {
+  border-left: 3px solid var(--rule); margin: .8rem 0; padding: .2rem 0 .2rem .9rem;
+}
+.chart { width: 100%; height: auto; }
+.chart .band { fill: var(--band); }
+.chart .centre { stroke: #1f6feb; stroke-width: 1; stroke-dasharray: 4 3; }
+.chart .axis { stroke: var(--rule); stroke-width: 1; }
+.chart .line { fill: none; stroke: currentColor; stroke-width: 1.6; }
+.chart .dot { fill: currentColor; }
+.chart .dot.baseline { fill: #1f6feb; }
+.chart .dot.candidate { fill: var(--block); }
+.chart text { font-size: 11px; fill: var(--muted); }
+.flag { font-size: .78rem; color: var(--warn); }
+footer { margin-top: 3rem; padding-top: .8rem; border-top: 1px solid var(--rule); }
+</style>
+</head>
+<body>
+
+<h1>Regression report</h1>
+<p>
+  <span class="verdict pass">PASS</span>
+  <span class="muted">
+    candidate <code>run_20261212T154953Z_9ad923</code>
+    · generated 2026-12-12T15:50:10+00:00
+  </span>
+</p>
+
+<h2>Calibration</h2>
+<p class="muted">
+  Measured properties of the measuring apparatus, not of the feature. They are
+  first because they decide what every number below is allowed to mean: a
+  change smaller than a tier's noise floor cannot be told from two identical
+  runs, and a change smaller than its minimum detectable effect cannot be told
+  from zero.
+</p>
+<div class="panel">
+  <div class="instrument">
+    <div class="label">Judge vs. human</div>
+      <div class="value">
+          0.5733
+      </div>
+      <div class="ci">
+        95% CI [0.326, 0.784]
+      </div>
+      <div class="ci">
+        quadratic kappa · n=41      </div>
+<div class="detail">quadratic-weighted, because the scores are ordinal and being one point out is not the same mistake as being four points out</div>  </div>
+  <div class="instrument">
+    <div class="label">Human vs. human (summaries)</div>
+      <div class="value">
+          0.6361
+      </div>
+      <div class="ci">
+        95% CI [0.379, 0.848]
+      </div>
+      <div class="ci">
+        quadratic kappa · n=41      </div>
+<div class="detail">the scale the judge coefficient above is read against: it says whether that number is a mediocre judge or a hard task</div>  </div>
+  <div class="instrument">
+    <div class="label">Annotator vs. annotator</div>
+      <div class="value">
+          0.7392
+      </div>
+      <div class="ci">
+        95% CI [0.589, 0.879]
+      </div>
+      <div class="ci">
+        unweighted kappa · n=51      </div>
+<div class="detail">the ceiling on every tier-1 number: the model cannot be scored above it</div>  </div>
+  <div class="instrument">
+    <div class="label">Tier-1 noise floor</div>
+      <div class="value">
+          2.08pp
+      </div>
+      <div class="ci">
+        pass-rate proportion · n=10      </div>
+<div class="detail">observed span over 10 repeats of one unchanged prompt with the cache off; sd 0.0073</div>  </div>
+  <div class="instrument">
+    <div class="label">Tier-2 noise floor</div>
+      <div class="value">
+          0.1220
+      </div>
+      <div class="ci">
+        rubric points · n=10      </div>
+<div class="detail">observed span over 10 repeats of one unchanged prompt with the cache off; sd 0.0378</div>  </div>
+  <div class="instrument">
+    <div class="label">Tier-1 MDE</div>
+      <div class="value">
+          13.21pp
+      </div>
+      <div class="ci">
+        pass-rate proportion · n=96      </div>
+<div class="detail">the smallest change detectable at 80% power by exact McNemar on discordant pairs, n=96</div>  </div>
+  <div class="instrument">
+    <div class="label">Tier-2 MDE</div>
+      <div class="value">
+          0.3137
+      </div>
+      <div class="ci">
+        rubric points · n=41      </div>
+<div class="detail">the smallest change detectable at 80% power by paired bootstrap on the mean judged score, n=41</div>  </div>
+</div>
+
+<h2>Run metadata</h2>
+<p class="muted">
+  Bold marks a field that differs between the two runs. A delta can only be
+  attributed to one variable at a time, so more than one bold row is itself a
+  caveat on everything below.
+</p>
+<table>
+  <tr><th></th><th>baseline</th><th>candidate</th></tr>
+  <tr>
+    <td>run</td>
+    <td style="font-weight:600"><code>run_20261212T154935Z_acfec9</code></td>
+    <td style="font-weight:600"><code>run_20261212T154953Z_9ad923</code></td>
+  </tr>
+  <tr>
+    <td>started</td>
+    <td style="font-weight:600"><code>2026-12-12T15:49:35+00:00</code></td>
+    <td style="font-weight:600"><code>2026-12-12T15:49:53+00:00</code></td>
+  </tr>
+  <tr>
+    <td>prompt</td>
+    <td><code>v1_baseline</code></td>
+    <td><code>v1_baseline</code></td>
+  </tr>
+  <tr>
+    <td>prompt hash</td>
+    <td><code>336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f</code></td>
+    <td><code>336a2d6508d6fcfb874f911a8b88b1d1d6d54fcd5dc9898a692d6b069bf6481f</code></td>
+  </tr>
+  <tr>
+    <td>model snapshot</td>
+    <td><code>gpt-4o-mini-2024-07-18</code></td>
+    <td><code>gpt-4o-mini-2024-07-18</code></td>
+  </tr>
+  <tr>
+    <td>judge snapshot</td>
+    <td><code>gpt-4o-2024-08-06</code></td>
+    <td><code>gpt-4o-2024-08-06</code></td>
+  </tr>
+  <tr>
+    <td>rubric hash</td>
+    <td><code>9f1414d2916609cd97f1ce3d540d536b1815bb57d69604e1065e64f078b77cd8</code></td>
+    <td><code>9f1414d2916609cd97f1ce3d540d536b1815bb57d69604e1065e64f078b77cd8</code></td>
+  </tr>
+  <tr>
+    <td>dataset hash</td>
+    <td><code>e441408ec19c0c82b06c9ae8b2d33f00e274f8b43f36fc53e204a083e62dd3e5</code></td>
+    <td><code>e441408ec19c0c82b06c9ae8b2d33f00e274f8b43f36fc53e204a083e62dd3e5</code></td>
+  </tr>
+  <tr>
+    <td>git sha</td>
+    <td><code>574299a6456ef50f265c009f77a3480a0b628702</code></td>
+    <td><code>574299a6456ef50f265c009f77a3480a0b628702</code></td>
+  </tr>
+</table>
+
+<h2>Verdict</h2>
+<p>Nothing in this comparison argued for anything worse than PASS.</p>
+<h3>Caveats</h3>
+<ul class="muted">
+  <li><code>nothing_changed</code> — both runs used the same prompt hash and the same model snapshot, so any delta here is the instrument&#39;s own noise rather than an effect - which is what `calibrate noise-floor` measures deliberately</li>
+</ul>
+
+<h2>Per tier</h2>
+<table>
+  <tr>
+    <th>tier</th><th>grader</th><th class="num">n</th><th class="num">baseline</th>
+    <th class="num">candidate</th><th class="num">effect</th><th class="num">p</th>
+    <th>vs. noise floor</th>
+  </tr>
+  <tr>
+    <td>1</td>
+    <td><code>category_match</code></td>
+    <td class="num">96</td>
+    <td class="num">85.4%</td>
+    <td class="num">87.5%</td>
+    <td class="num">+2.08pp (2)</td>
+    <td class="num">0.5000</td>
+    <td>inside the measured noise floor</td>
+  </tr>
+  <tr>
+    <td>1</td>
+    <td><code>parse_valid</code></td>
+    <td class="num">96</td>
+    <td class="num">100.0%</td>
+    <td class="num">100.0%</td>
+    <td class="num">+0.00pp (0)</td>
+    <td class="num">1.0000</td>
+    <td>not assessed</td>
+  </tr>
+  <tr>
+    <td>2</td>
+    <td><code>summary_quality</code></td>
+    <td class="num">41</td>
+    <td class="num">4.439</td>
+    <td class="num">4.463</td>
+    <td class="num">+0.024 pts</td>
+    <td class="num">0.7704</td>
+    <td>inside the measured noise floor</td>
+  </tr>
+</table>
+<p class="muted">
+  <code>category_match</code>: b=0 newly broken,
+  c=2 newly fixed, discordant rate
+  0.0208 measured from this pair.
+  Fewer than the 6 one-directional flips needed to
+  reach significance at any n.
+</p>
+<p class="muted">
+  <code>parse_valid</code>: b=0 newly broken,
+  c=0 newly fixed, discordant rate
+  0.0000 measured from this pair.
+  Fewer than the 6 one-directional flips needed to
+  reach significance at any n.
+</p>
+<p class="muted">
+  Tier-2 95% CI on the mean difference:
+  [-0.049, +0.098]
+  over 10,000 resamples;
+  1 case(s) worse, 2 better.
+</p>
+
+<h2>Tier-1 pass rate over the last 30 runs</h2>
+<p class="muted">
+  The shaded band is the measured noise floor drawn around the baseline's pass
+  rate. A point inside it is a run this instrument cannot distinguish from the
+  baseline, however far the line appears to move.
+</p>
+<svg class="chart" viewBox="0 0 760 240"
+     role="img" aria-label="Tier-1 pass rate over the last 18 runs">
+  <rect class="band" x="58" y="46.0"
+        width="688" height="128.0"></rect>
+  <line class="centre" x1="58" y1="110.0"
+        x2="746" y2="110.0"></line>
+  <line class="axis" x1="58" y1="206.0"
+        x2="746" y2="206.0" opacity="0.4"></line>
+  <text x="50" y="210.0" text-anchor="end">82.3%</text>
+  <line class="axis" x1="58" y1="158.0"
+        x2="746" y2="158.0" opacity="0.4"></line>
+  <text x="50" y="162.0" text-anchor="end">83.9%</text>
+  <line class="axis" x1="58" y1="110.0"
+        x2="746" y2="110.0" opacity="0.4"></line>
+  <text x="50" y="114.0" text-anchor="end">85.4%</text>
+  <line class="axis" x1="58" y1="62.0"
+        x2="746" y2="62.0" opacity="0.4"></line>
+  <text x="50" y="66.0" text-anchor="end">87.0%</text>
+  <line class="axis" x1="58" y1="14.0"
+        x2="746" y2="14.0" opacity="0.4"></line>
+  <text x="50" y="18.0" text-anchor="end">88.5%</text>
+  <line class="axis" x1="58" y1="206"
+        x2="746" y2="206"></line>
+  <polyline class="line" points="58.0,110.0 98.47,78.0 138.94,78.0 179.41,78.0 219.88,46.0 260.35,110.0 300.82,46.0 341.29,78.0 381.76,78.0 422.24,78.0 462.71,46.0 503.18,46.0 543.65,110.0 584.12,78.0 624.59,78.0 665.06,110.0 705.53,110.0 746.0,46.0"></polyline>
+  <circle class="dot history" cx="58.0" cy="110.0" r="3.4">
+    <title>run_20261210T170643Z_f82a49 · v1_baseline · 85.4% of 96</title>
+  </circle>
+  <circle class="dot history" cx="98.47" cy="78.0" r="3.4">
+    <title>run_20261210T170706Z_c84835 · v1_baseline · 86.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="138.94" cy="78.0" r="3.4">
+    <title>run_20261210T201657Z_c5213d · v1_baseline · 86.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="179.41" cy="78.0" r="3.4">
+    <title>run_20261210T201720Z_06ae57 · v1_baseline · 86.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="219.88" cy="46.0" r="3.4">
+    <title>run_20261210T212140Z_beed77 · v1_baseline · 87.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="260.35" cy="110.0" r="3.4">
+    <title>run_20261210T212202Z_ac68ce · v1_baseline · 85.4% of 96</title>
+  </circle>
+  <circle class="dot history" cx="300.82" cy="46.0" r="3.4">
+    <title>run_20261210T212710Z_7b6d94 · v1_baseline · 87.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="341.29" cy="78.0" r="3.4">
+    <title>run_20261210T212732Z_b21ca4 · v1_baseline · 86.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="381.76" cy="78.0" r="3.4">
+    <title>run_20261211T001233Z_4b4a83 · v1_baseline · 86.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="422.24" cy="78.0" r="3.4">
+    <title>run_20261211T001253Z_74b7c0 · v1_baseline · 86.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="462.71" cy="46.0" r="3.4">
+    <title>run_20261211T001505Z_4f68a8 · v1_baseline · 87.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="503.18" cy="46.0" r="3.4">
+    <title>run_20261211T001525Z_bf9b26 · v1_baseline · 87.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="543.65" cy="110.0" r="3.4">
+    <title>run_20261211T145942Z_e99fd1 · v1_baseline · 85.4% of 96</title>
+  </circle>
+  <circle class="dot history" cx="584.12" cy="78.0" r="3.4">
+    <title>run_20261211T150004Z_2c728f · v1_baseline · 86.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="624.59" cy="78.0" r="3.4">
+    <title>run_20261211T181102Z_c92f94 · v1_baseline · 86.5% of 96</title>
+  </circle>
+  <circle class="dot history" cx="665.06" cy="110.0" r="3.4">
+    <title>run_20261211T181122Z_cfb598 · v1_baseline · 85.4% of 96</title>
+  </circle>
+  <circle class="dot baseline" cx="705.53" cy="110.0" r="3.4">
+    <title>run_20261212T154935Z_acfec9 · v1_baseline · 85.4% of 96</title>
+  </circle>
+  <circle class="dot candidate" cx="746.0" cy="46.0" r="3.4">
+    <title>run_20261212T154953Z_9ad923 · v1_baseline · 87.5% of 96</title>
+  </circle>
+  <text x="58.0" y="224" text-anchor="middle">2026-12-10</text>
+  <text x="422.24" y="224" text-anchor="middle">2026-12-11</text>
+  <text x="746.0" y="224" text-anchor="middle">2026-12-12</text>
+</svg>
+<p class="muted">
+  18 run(s) plotted, oldest left. Blue marks the baseline,
+  red the candidate. Only completed <code>kind=eval</code> runs over one dataset hash
+  are included: a noise-floor repeat is a deliberate duplicate, and plotting it would
+  make the line part picture of the prompt and part picture of the instrument.
+</p>
+
+<h2>Per slice</h2>
+<p class="muted">
+  Benjamini-Hochberg across 12 tier-1 and
+  11 tier-2 hypotheses, corrected separately. Slices are
+  pre-registered from the dataset alone, so no result here chose which question to ask.
+  q is the corrected p-value; read it, not p.
+</p>
+<table>
+  <tr>
+    <th>slice</th><th class="num">tier</th><th class="num">n</th><th class="num">effect</th>
+    <th class="num">p</th><th class="num">q</th><th></th>
+  </tr>
+  <tr>
+    <td><code>category:account</code></td>
+    <td class="num">1</td>
+    <td class="num">21</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag"> few flips    </td>
+  </tr>
+  <tr>
+    <td><code>category:account</code></td>
+    <td class="num">2</td>
+    <td class="num">8</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20    </td>
+  </tr>
+  <tr>
+    <td><code>category:billing</code></td>
+    <td class="num">1</td>
+    <td class="num">25</td>
+    <td class="num">+0.0800</td>
+    <td class="num">0.5000</td>
+    <td class="num">1.0000</td>
+    <td class="flag"> few flips    </td>
+  </tr>
+  <tr>
+    <td><code>category:billing</code></td>
+    <td class="num">2</td>
+    <td class="num">9</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20    </td>
+  </tr>
+  <tr>
+    <td><code>category:general</code></td>
+    <td class="num">1</td>
+    <td class="num">22</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag"> few flips    </td>
+  </tr>
+  <tr>
+    <td><code>category:general</code></td>
+    <td class="num">2</td>
+    <td class="num">10</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20    </td>
+  </tr>
+  <tr>
+    <td><code>category:technical</code></td>
+    <td class="num">1</td>
+    <td class="num">28</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag"> few flips    </td>
+  </tr>
+  <tr>
+    <td><code>category:technical</code></td>
+    <td class="num">2</td>
+    <td class="num">14</td>
+    <td class="num">+0.0714</td>
+    <td class="num">0.7812</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20    </td>
+  </tr>
+  <tr>
+    <td><code>difficulty:easy</code></td>
+    <td class="num">1</td>
+    <td class="num">53</td>
+    <td class="num">+0.0189</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag"> few flips    </td>
+  </tr>
+  <tr>
+    <td><code>difficulty:easy</code></td>
+    <td class="num">2</td>
+    <td class="num">24</td>
+    <td class="num">+0.0833</td>
+    <td class="num">0.2502</td>
+    <td class="num">1.0000</td>
+    <td class="flag">    </td>
+  </tr>
+  <tr>
+    <td><code>difficulty:medium</code></td>
+    <td class="num">1</td>
+    <td class="num">21</td>
+    <td class="num">+0.0476</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag"> few flips    </td>
+  </tr>
+  <tr>
+    <td><code>difficulty:medium</code></td>
+    <td class="num">2</td>
+    <td class="num">8</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20    </td>
+  </tr>
+  <tr>
+    <td><code>slice:ambiguous</code>      <span class="muted">(= difficulty:hard)</span></td>
+    <td class="num">1</td>
+    <td class="num">22</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag"> few flips    </td>
+  </tr>
+  <tr>
+    <td><code>slice:ambiguous</code>      <span class="muted">(= difficulty:hard)</span></td>
+    <td class="num">2</td>
+    <td class="num">9</td>
+    <td class="num">-0.1111</td>
+    <td class="num">0.7034</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20    </td>
+  </tr>
+  <tr>
+    <td><code>slice:long</code></td>
+    <td class="num">1</td>
+    <td class="num">30</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag"> few flips    </td>
+  </tr>
+  <tr>
+    <td><code>slice:long</code></td>
+    <td class="num">2</td>
+    <td class="num">13</td>
+    <td class="num">+0.1538</td>
+    <td class="num">0.2232</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20    </td>
+  </tr>
+  <tr>
+    <td><code>slice:mentions_brand</code></td>
+    <td class="num">1</td>
+    <td class="num">37</td>
+    <td class="num">+0.0541</td>
+    <td class="num">0.5000</td>
+    <td class="num">1.0000</td>
+    <td class="flag"> few flips    </td>
+  </tr>
+  <tr>
+    <td><code>slice:mentions_brand</code></td>
+    <td class="num">2</td>
+    <td class="num">18</td>
+    <td class="num">+0.0556</td>
+    <td class="num">0.7150</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20    </td>
+  </tr>
+  <tr>
+    <td><code>slice:mixed_language</code></td>
+    <td class="num">1</td>
+    <td class="num">2</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20 few flips    </td>
+  </tr>
+  <tr>
+    <td><code>slice:mixed_language</code></td>
+    <td class="num">2</td>
+    <td class="num">1</td>
+    <td class="num">+0.0000</td>
+    <td class="num">—</td>
+    <td class="num">—</td>
+    <td class="flag">n&lt;20    </td>
+  </tr>
+  <tr>
+    <td><code>slice:short</code></td>
+    <td class="num">1</td>
+    <td class="num">66</td>
+    <td class="num">+0.0303</td>
+    <td class="num">0.5000</td>
+    <td class="num">1.0000</td>
+    <td class="flag"> few flips    </td>
+  </tr>
+  <tr>
+    <td><code>slice:short</code></td>
+    <td class="num">2</td>
+    <td class="num">28</td>
+    <td class="num">-0.0357</td>
+    <td class="num">0.7066</td>
+    <td class="num">1.0000</td>
+    <td class="flag">    </td>
+  </tr>
+  <tr>
+    <td><code>slice:uninformative_subject</code></td>
+    <td class="num">1</td>
+    <td class="num">9</td>
+    <td class="num">+0.1111</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20 few flips    </td>
+  </tr>
+  <tr>
+    <td><code>slice:uninformative_subject</code></td>
+    <td class="num">2</td>
+    <td class="num">2</td>
+    <td class="num">+0.0000</td>
+    <td class="num">1.0000</td>
+    <td class="num">1.0000</td>
+    <td class="flag">n&lt;20    </td>
+  </tr>
+</table>
+<blockquote class="muted">11 slice result(s) have fewer than 20 paired cases and are UNDERPOWERED - reported, not to be concluded from: slice:mixed_language (tier 1, n=2), slice:uninformative_subject (tier 2, n=2), category:account (tier 2, n=8), difficulty:medium (tier 2, n=8), category:billing (tier 2, n=9), slice:ambiguous (tier 2, n=9), slice:uninformative_subject (tier 1, n=9), category:general (tier 2, n=10), slice:long (tier 2, n=13), category:technical (tier 2, n=14), slice:mentions_brand (tier 2, n=18)</blockquote>
+<blockquote class="muted">slice:ambiguous and difficulty:hard select identical rows and were tested once: they are one hypothesis, and correcting across both would count it twice</blockquote>
+<blockquote class="muted">slice:typos was not tested: no cases carry this tag, so there is nothing to test - it is a registered label with no members, not a null result</blockquote>
+<blockquote class="muted">slice:sarcastic was not tested: no cases carry this tag, so there is nothing to test - it is a registered label with no members, not a null result</blockquote>
+
+<h2>Changed cases</h2>
+<p class="muted">
+  Every section above is an aggregate, and an aggregate cannot be acted on: "tier 1 fell
+  4 points" says nothing about whether the prompt broke refund emails. Fixes are shown
+  beside breaks, because an edit that repairs six cases and breaks six has a flat pass
+  rate and is not a neutral change - it swapped which inputs work.
+</p>
+<div class="case ">
+  <p>
+    <code>gold_0070</code> — tier2_drop    <br>
+    <span class="muted">
+      expected <code>technical</code>      (also accepted: technical, account)      · judged 4.0/5 → 3.0/5
+    </span>
+  </p>
+  <p class="email">Do I really have to reinstall the app every time to log in?: I can&#39;t go online in the app becuase I only have access to the login page. I now have to uninstall, reinstall, then resync. This app sucks.</p>
+  <p class="before">− <code>technical</code> Customer is unable to log in to the app and is stuck on the login page, requiring uninstallation and reinstallation to access.</p>
+  <p class="after">+ <code>technical</code> Customer is unable to log in to the app and must uninstall and reinstall it each time to access the login page.</p>
+  <p class="muted">judge: The summary omits the customer&#39;s desire for a way past the login screen, which is an actionable detail.</p>
+</div>
+<div class="case fixed">
+  <p>
+    <code>gold_0006</code> — tier1_fixed    <br>
+    <span class="muted">
+      expected <code>billing</code>      · judged unjudged → unjudged
+    </span>
+  </p>
+  <p class="email">Overcharged $40 on my Uber trip: I had a trip that was 2 miles long, and I was charged $40 USD. Why was I charged a fare for 20 miles? What is wrong with Uber?</p>
+  <p class="before">− <code>general</code> Customer is inquiring about being overcharged $40 for a 2-mile Uber trip, questioning the fare calculation.</p>
+  <p class="after">+ <code>billing</code> Customer was overcharged $40 for a 2-mile Uber trip and questions why they were billed as if it were 20 miles.</p>
+</div>
+<div class="case fixed">
+  <p>
+    <code>gold_0031</code> — tier1_fixed    <br>
+    <span class="muted">
+      expected <code>billing</code>      · judged 4.0/5 → 4.0/5
+    </span>
+  </p>
+  <p class="email">hi: I ordered 4 quantities of 5-pack photo frames (20 total), but have only received 4 frames in total. I&#39;m not sure if this is a seller or Amazon issue - how can I get refunded for the 16 frames that were paid but are missing?</p>
+  <p class="before">− <code>general</code> Customer ordered 20 photo frames but only received 4 and is seeking a refund for the 16 missing frames.</p>
+  <p class="after">+ <code>billing</code> Customer ordered 20 photo frames but only received 4 and is asking how to get refunded for the 16 missing frames.</p>
+  <p class="muted">judge: The summary is faithful and actionable but omits the detail that the order was for four 5-packs of frames.</p>
+</div>
+<div class="case ">
+  <p>
+    <code>gold_0054</code> — tier2_gain    <br>
+    <span class="muted">
+      expected <code>technical</code>      · judged 3.0/5 → 4.0/5
+    </span>
+  </p>
+  <p class="email">URGENT: shipping notification emails aren&#39;t going out: Hi, your system is not working - it&#39;s not emailing customers shipping notifications and trackers, and this is the worst time of the year for this to happen. It started on Monday. Orders are getting marked as shipped on our end and the labels print fine, but the customers never get the email with the tracking number. I checked our settings and…</p>
+  <p class="before">− <code>technical</code> Customer reports that shipping notification emails are not being sent to customers, causing significant issues with order tracking and customer inquiries.</p>
+  <p class="after">+ <code>technical</code> Customer reports that shipping notification emails are not being sent to customers, causing issues with tracking information for about 300 orders a day since Monday.</p>
+  <p class="muted">judge: The summary is faithful and covers the main issue, but it omits the urgency of needing it fixed today.</p>
+</div>
+<div class="case ">
+  <p>
+    <code>gold_0119</code> — tier2_gain    <br>
+    <span class="muted">
+      expected <code>technical</code>      · judged 4.0/5 → 5.0/5
+    </span>
+  </p>
+  <p class="email">Spotify activity stopped showing on Facebook after Sept 25: I have an issue where my Spotify activity does not show up on Facebook anymore. The last time it showed a song is September 25th, and I&#39;ve been listening every day since. I like having it on because a few friends and I share music that way, and they&#39;ve started asking if I stopped using Spotify. I checked the Spotify settings and sharing…</p>
+  <p class="before">− <code>technical</code> Customer&#39;s Spotify activity stopped showing on Facebook after September 25th despite settings indicating they are still connected and sharing is enabled.</p>
+  <p class="after">+ <code>technical</code> Customer&#39;s Spotify activity stopped showing on Facebook after September 25th despite settings indicating that sharing is enabled and attempts to reconnect the accounts.</p>
+  <p class="muted">judge: The summary is faithful, includes all actionable details, and is concise.</p>
+</div>
+
+<footer class="muted">
+  <p>
+    Tiers are reported separately and never combined: a blended score lets a tier-1
+    accuracy drop hide behind a tier-2 gain. Thresholds come from the measured noise
+    floor in <code>reports/calibration.json</code>, and a change at or inside it cannot
+    fail a build however the policy is configured.
+  </p>
+  <p>
+    Rendered from the single document <code>regressor compare --json-out</code> writes,
+    which is also what the pull request comment and the Slack alert are rendered from.
+  </p>
+</footer>
+
+</body>
+</html>
