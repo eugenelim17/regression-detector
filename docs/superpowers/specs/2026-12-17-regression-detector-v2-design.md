@@ -1,6 +1,6 @@
 # Regression detector V2: design
 
-Date: 2026-12-17 · Owner: Eugene · Status: draft, awaiting Eugene's approval
+Date: 2026-12-17 · Owner: Eugene · Status: draft for Eugene's approval
 Working name: **promptdiff** (placeholder; Claude's call, rename freely)
 
 Decisions are marked **[Eugene]** where Eugene made them in the brainstorm and
@@ -445,7 +445,28 @@ A new repository for V2; V1 stays untouched as "the first version" and the V2
 README links to it with a short "what I learned and changed" section. This
 design doc moves there when it is created.
 
-## 15. Left to the builder
+## 15. How it gets built
+
+- **Claude writes the code and Eugene reviews it [Eugene].** Chosen over Eugene
+  writing it with Claude tutoring (slowest) and a split where Eugene writes the
+  decision logic.
+- V1's weak spot was code Eugene couldn't explain, so three guards **[Claude]**:
+  1. Work arrives as small pull requests, one task each, with a plain-English
+     description of what it does and why. Eugene reviews and merges.
+  2. Each layer ends with an explain-back quiz: Claude asks interview-style
+     questions about the actual code and grades the answers against it. The
+     next layer starts only once Eugene can explain the current one.
+  3. Code is written to be read: plain libraries over clever ones, short
+     modules, comments that say why, tests that read like examples.
+- Logistics to settle in the plan **[Claude]** proposals:
+  - The ~$0.20 recording run uses Eugene's OpenAI key, either on his Mac or
+    with the key added to the cloud environment as a secret.
+  - Claude creates the new repository when Eugene says so.
+  - Eugene creates the free hosting account, since it is his to own.
+  - Any deadline (for example, job applications going out) sets the pace and
+    whether layer 3 fits before it.
+
+## 16. Left to the builder
 
 - Database and ORM library, CSS / component library, frontend state handling,
   exact API routes and payload shapes, chart approach for the grid.
